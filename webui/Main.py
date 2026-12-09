@@ -10161,6 +10161,28 @@ def _render_viral_remake_section(params):
                 st.markdown("**爆款点：**")
                 for point in viral_points:
                     st.markdown(f"- {point}")
+            score_card = viral_remake.get_score_card(analysis)
+            st.markdown("**素材诊断评分：**")
+            if score_card is None:
+                st.markdown("- 未评分（这条是旧版分析，没有打分字段）")
+            else:
+                for dimension in score_card.get("dimensions") or []:
+                    score = dimension.get("score")
+                    score_text = f"{score}/10" if score is not None else "未评分"
+                    line = f"- {dimension.get('name', '')}：{score_text}"
+                    if dimension.get("reason"):
+                        line += f" —— {dimension['reason']}"
+                    st.markdown(line)
+                    if dimension.get("suggestion"):
+                        st.markdown(f"  建议：{dimension['suggestion']}")
+                total = score_card.get("total")
+                st.markdown(
+                    f"**总分：{total}/50**"
+                    if total is not None
+                    else "**总分：未评分**"
+                )
+                if score_card.get("summary"):
+                    st.markdown(f"总评：{score_card['summary']}")
             shots = analysis.get("shots") or []
             if shots:
                 st.markdown("**分镜：**")
@@ -10184,6 +10206,93 @@ def _render_viral_remake_section(params):
                         st.markdown(f"  - {step}")
             except viral_remake.ViralRemakeError:
                 pass
+
+    # ---- 竞品批量对比：多条链接逐条分析 + 广告文案直贴 ----
+    st.write("竞品批量对比：一次看多条竞品都在怎么做")
+    st.caption(
+        "每条链接约 1-3 分钟，最多 5 条；失败的一条不影响其余。没有视频链接时，"
+        "可直接粘贴竞品广告文案。只做公开竞品的思路对比，不登录、不爬取广告库。"
+    )
+    st.text_area(
+        "竞品链接（每行一条 TikTok 链接）",
+        placeholder="https://www.tiktok.com/@xxx/video/xxx\nhttps://www.tiktok.com/@yyy/video/yyy",
+        height=90,
+        key="viral_competitor_links",
+    )
+    st.text_area(
+        "竞品广告文案（没有视频时直接贴文案，多条之间空一行）",
+        placeholder="例如：\n这款香水留香一整天，约会必备，点击主页下单\n\n三秒告诉你为什么人人都在喷它",
+        height=90,
+        key="viral_competitor_ad_texts",
+    )
+    if st.button("批量分析竞品", key="viral_competitor_btn", use_container_width=True):
+        links_text = (st.session_state.get("viral_competitor_links") or "").strip()
+        ad_text = (st.session_state.get("viral_competitor_ad_texts") or "").strip()
+        links, skipped = viral_remake.parse_competitor_links(links_text)
+        ad_texts = [
+            chunk.strip()
+            for chunk in ad_text.split("\n\n")
+            if chunk.strip()
+        ]
+        if not links and not ad_texts:
+            st.error("请先粘贴竞品链接，或直接粘贴竞品广告文案")
+        else:
+            if skipped:
+                st.warning(f"跳过了 {skipped} 行：不是 TikTok 链接，或超过 5 条上限")
+            with st.spinner("正在逐条分析竞品，请耐心等几分钟…"):
+                try:
+                    items = (
+                        viral_remake.analyze_competitor_batch(links)
+                        if links
+                        else []
+                    )
+                    compare = viral_remake.compare_competitors(items, ad_texts)
+                    st.session_state["viral_competitor_compare"] = {
+                        "items": items,
+                        "compare": compare,
+                    }
+                    st.success("竞品对比完成")
+                except viral_remake.ViralRemakeError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    logger.exception(f"viral competitor compare failed: {exc}")
+                    st.error(f"竞品对比失败：{exc}")
+    compare_state = st.session_state.get("viral_competitor_compare") or {}
+    if compare_state:
+        items = compare_state.get("items") or []
+        if items:
+            st.markdown("**逐条分析结果：**")
+            for item in items:
+                if item.get("ok"):
+                    st.markdown(f"- ✅ {item.get('url', '')}：分析成功")
+                else:
+                    st.markdown(
+                        f"- ❌ {item.get('url', '')}：{item.get('error', '分析失败')}"
+                    )
+        compare = compare_state.get("compare") or {}
+        rows = compare.get("rows") or []
+        if rows:
+            st.markdown("**竞品对比表：**")
+            for row in rows:
+                st.markdown(
+                    f"- **{row.get('source', '')}**｜钩子句式："
+                    f"{row.get('hook_formula', '') or '—'}｜主打卖点："
+                    f"{row.get('selling_point', '') or '—'}｜素材形式："
+                    f"{row.get('material_form', '') or '—'}｜转化引导："
+                    f"{row.get('cta', '') or '—'}"
+                )
+        common_hooks = compare.get("common_hooks") or []
+        if common_hooks:
+            st.markdown("**大家都在用的钩子类型：**")
+            for point in common_hooks:
+                st.markdown(f"- {point}")
+        gaps = compare.get("selling_point_gaps") or []
+        if gaps:
+            st.markdown("**都没讲的卖点空缺：**")
+            for point in gaps:
+                st.markdown(f"- {point}")
+        if compare.get("summary"):
+            st.markdown(f"**共性结论：**{compare['summary']}")
 
     # ---- 批量钩子：一个演示，五个开头 ----
     st.write("批量钩子：一个演示，五个开头")
@@ -10481,13 +10590,17 @@ def _render_viral_remake_section(params):
     # ---- 复盘：看数据，定下一批钩子 ----
     st.divider()
     st.write("复盘：看数据，定下一批拍什么")
-    st.caption("把各条视频的数据粘贴进来，只做文本分析，不拉取任何平台数据。")
+    st.caption(
+        "把各条视频的数据粘贴进来，只做文本分析，不拉取任何平台数据。"
+        "可选：每行再加花费、转化数、ROI 或获客成本，贴多少算多少，缺失不报错。"
+    )
     st.text_area(
         "各条视频的数据（每行一条）",
         placeholder=(
             "示例：\n"
             "钩子A“ChatGPT能剪视频了” | 播放 12000 | 点赞 300 | 评论 25 | 分享 40\n"
-            "钩子B“给每天开3个会的人” | 播放 800 | 点赞 20 | 评论 1 | 分享 2"
+            "钩子B“给每天开3个会的人” | 播放 800 | 点赞 20 | 评论 1 | 分享 2\n"
+            "可选列示例：钩子C | 播放 5000 | 点赞 120 | 花费 200元 | 转化 10 | ROI 2.5 | 获客成本 20元"
         ),
         height=140,
         key="viral_review_stats",
@@ -10511,6 +10624,32 @@ def _render_viral_remake_section(params):
     if review:
         with st.container(border=True):
             st.write("复盘结果")
+            material_layer = review.get("material_layer") or {}
+            winners = material_layer.get("winners") or []
+            declining = material_layer.get("declining") or []
+            if winners or declining:
+                st.markdown("**素材层：**")
+                for point in winners:
+                    st.markdown(f"- 起量：{point}")
+                for point in declining:
+                    st.markdown(f"- 衰退：{point}")
+            budget_layer = review.get("budget_layer") or {}
+            waste = budget_layer.get("waste") or []
+            budget_notes = budget_layer.get("notes") or []
+            if waste or budget_notes:
+                st.markdown("**预算层：**")
+                for point in waste:
+                    st.markdown(f"- 疑似浪费：{point}")
+                for point in budget_notes:
+                    st.markdown(f"- {point}")
+            next_actions = review.get("next_actions") or []
+            if next_actions:
+                st.markdown("**下一轮优化建议：**")
+                for item in next_actions:
+                    reason = f"（{item['reason']}）" if item.get("reason") else ""
+                    st.markdown(
+                        f"- {item.get('video', '')}：{item.get('action', '')}{reason}"
+                    )
             top_common = review.get("top_common") or []
             if top_common:
                 st.markdown("**起量视频的共性：**")

@@ -7,7 +7,7 @@
 2. 分析 -> ffmpeg 每 2 秒抽一帧（最多 10 帧，480p），音频用 faster-whisper
    tiny 模型转录，再把关键帧 + 转录文本发给已配置的 Gemini 做视觉分析，
    输出结构化 JSON：钩子、结构、分镜、节奏、字幕风格、音乐氛围、结尾号召、
-   爆款点。
+   爆款点，再加一张素材诊断评分卡（5 个维度逐项打分 0-10 + 理由 + 修改建议）。
 3. 复刻 -> 按分析出的结构/镜数/时长，用现有 llm.generate_script 生成新文案，
    注入用户产品信息和附加提示词，输出可直接进现有生成流水线的 video_script。
 4. 批量钩子 -> 把分析拆成钩子段（前 3 秒）+ 演示段（产品怎么用），演示文案
@@ -17,6 +17,13 @@
    定妆照，不调用任何付费生图模型。
 6. 复盘 -> 用户粘贴各条视频的播放/点赞/评论/分享数据，Gemini 文本分析给
    出起量共性、拉胯共性和下一批 5 条钩子；不拉取任何平台数据。
+   可选列花费/转化数/ROI/获客成本：贴多少算多少，缺失不报错；分析输出
+   分层给结论：素材层、预算层、下一轮优化建议（保留/停掉/加预算）。
+7. 竞品批量对比 -> 一次粘贴多条竞品 TikTok 链接逐条分析（失败一条不中断
+   其余），或直接粘贴竞品广告文案文本，Gemini 文本汇总成竞品对比表
+   （钩子句式、主打卖点、素材形式、转化引导）+ 共性结论（大家都在用的
+   钩子类型、都没讲的卖点空缺）。不登录、不爬取 Meta Ads Library、不接
+   任何广告库 API。
 
 只复刻思路和结构：不照搬原片画面、音乐和口播原文；分析用的原视频和关键帧
 只放在临时目录，分析完即删，不进入生成素材。
@@ -385,6 +392,22 @@ _ANALYSIS_SYSTEM_PROMPT = """你是一位短视频爆款拆解专家。只分析
   "music_mood": "音乐氛围（一句话）",
   "cta": "结尾号召（一句话：它怎么引导点赞/关注/购买）",
   "viral_points": ["爆款点1", "爆款点2", "爆款点3"],
+  "score_card": {
+    "dimensions": [
+      {"key": "hook", "name": "前3秒钩子抓不抓人", "score": 8,
+       "reason": "一句话理由", "suggestion": "一条具体修改建议"},
+      {"key": "selling_point", "name": "产品卖点突不突出", "score": 7,
+       "reason": "一句话理由", "suggestion": "一条具体修改建议"},
+      {"key": "human_feel", "name": "有没有真人感", "score": 9,
+       "reason": "一句话理由", "suggestion": "一条具体修改建议"},
+      {"key": "cta", "name": "转化引导清不清晰", "score": 6,
+       "reason": "一句话理由", "suggestion": "一条具体修改建议"},
+      {"key": "pace_subtitle", "name": "节奏与字幕", "score": 8,
+       "reason": "一句话理由", "suggestion": "一条具体修改建议"}
+    ],
+    "total": 38,
+    "summary": "一句话总评"
+  },
   "hook_segment": {
     "original_line": "钩子段原话大意（一句话，不要照搬原文）",
     "formula": "钩子句式，如：断言式/点名人群/反常识/数字结果/身份自述",
@@ -512,6 +535,76 @@ def analyze_tiktok_url(url: str, app_config=None) -> dict:
         )
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 素材诊断评分卡：5 个维度逐项打分 + 理由 + 修改建议
+# ---------------------------------------------------------------------------
+
+SCORE_DIMENSIONS = [
+    ("hook", "前3秒钩子抓不抓人"),
+    ("selling_point", "产品卖点突不突出"),
+    ("human_feel", "有没有真人感"),
+    ("cta", "转化引导清不清晰"),
+    ("pace_subtitle", "节奏与字幕"),
+]
+
+
+def get_score_card(analysis: dict) -> dict | None:
+    """从分析结果里取素材诊断评分卡，归一化后返回；没有则返回 None。
+
+    归一化：5 个维度按固定顺序输出，分数夹到 0-10 整数，缺失的维度不编造
+    分数（score 为 None，UI 显示“未评分”）；总分缺失时按已有分数求和，
+    5 个维度全缺时 total 也为 None。旧版分析没有 score_card 字段时
+    返回 None，调用方显示“未评分”而不是崩。
+    """
+    if not isinstance(analysis, dict):
+        return None
+    raw = analysis.get("score_card")
+    if not isinstance(raw, dict):
+        return None
+    by_key: dict[str, dict] = {}
+    for item in (raw.get("dimensions") or []):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if key:
+            by_key[key] = item
+    dimensions = []
+    total = 0
+    scored = 0
+    for key, name in SCORE_DIMENSIONS:
+        item = by_key.get(key) or {}
+        score = item.get("score")
+        try:
+            score_int = int(round(float(score))) if score is not None else None
+        except (TypeError, ValueError):
+            score_int = None
+        if score_int is not None:
+            score_int = max(0, min(10, score_int))
+            total += score_int
+            scored += 1
+        dimensions.append(
+            {
+                "key": key,
+                "name": name,
+                "score": score_int,
+                "reason": str(item.get("reason") or "").strip(),
+                "suggestion": str(item.get("suggestion") or "").strip(),
+            }
+        )
+    raw_total = raw.get("total")
+    try:
+        total_value = int(round(float(raw_total))) if raw_total is not None else None
+    except (TypeError, ValueError):
+        total_value = None
+    if total_value is None:
+        total_value = total if scored else None
+    return {
+        "dimensions": dimensions,
+        "total": total_value,
+        "summary": str(raw.get("summary") or "").strip(),
+    }
 
 
 def build_remake_script(
@@ -890,12 +983,20 @@ def build_character_card(
 # ---------------------------------------------------------------------------
 
 def analyze_review(stats_text: str, app_config=None) -> dict:
-    """复盘：按用户粘贴的各条视频数据，输出起量共性、拉胯共性和下一批钩子。
+    """复盘：按用户粘贴的各条视频数据，分层输出结论。
 
-    纯文本分析，不拉取任何平台数据。stats_text 每行一条，含标题/钩子、
-    播放、点赞、评论、分享即可，格式不规整也能分析。返回
-    {"top_common": [...最多3条], "weak_common": [...最多2条],
+    纯文本分析，不拉取任何平台数据。stats_text 每行一条，基础列是标题/钩子、
+    播放、点赞、评论、分享；可选列是花费、转化数、ROI、获客成本，贴多少算
+    多少，缺失不报错、不编造。只贴基础列的老格式仍能跑通。
+
+    返回（除旧键 top_common/weak_common/next_hooks 外，新增分层键）：
+    {"material_layer": {"winners": [...], "declining": [...]},
+     "budget_layer": {"waste": [...], "notes": [...]},
+     "next_actions": [{"video": 标题/钩子, "action": "保留/停掉/加预算",
+                       "reason": "..."}],
+     "top_common": [...最多3条], "weak_common": [...最多2条],
      "next_hooks": [...5条]}。
+    没给花费/转化数据时，预算层不编造结论，notes 里注明无法判断。
     """
     stats_text = (stats_text or "").strip()
     if not stats_text:
@@ -906,26 +1007,247 @@ def analyze_review(stats_text: str, app_config=None) -> dict:
         "你是一位短视频数据复盘专家。只看下面用户粘贴的各条视频数据，"
         "不要编造数据里没有的数字和结论。只输出合法 JSON，不要加 markdown "
         "代码围栏，不要输出 JSON 之外的文字。\n"
-        "各条视频数据（每行一条）：\n"
+        "各条视频数据（每行一条；基础列是标题/钩子、播放、点赞、评论、分享；"
+        "可选列是花费、转化数、ROI、获客成本——用户贴了才有，没贴的列"
+        "不要编造，预算层直接注明无法判断）：\n"
         f"{stats_text}\n"
         "输出 JSON 结构：\n"
         "{\n"
+        '  "material_layer": {"winners": ["起量的钩子/素材及原因"],'
+        ' "declining": ["衰退的钩子/素材及原因"]},\n'
+        '  "budget_layer": {"waste": ["花得多转化少的视频及原因"],'
+        ' "notes": ["预算相关说明；没给花费/转化数据时写明无法判断"]},\n'
+        '  "next_actions": [{"video": "视频标题/钩子", '
+        '"action": "保留/停掉/加预算", "reason": "一句话理由"}],\n'
         '  "top_common": ["起量视频的共性1", "共性2", "共性3"],\n'
         '  "weak_common": ["拉胯视频的共性1", "共性2"],\n'
         '  "next_hooks": ["下一批钩子1", "钩子2", "钩子3", "钩子4", "钩子5"]\n'
         "}\n"
         "要求：起量共性最多 3 条，拉胯共性最多 2 条，下一批钩子正好 5 条；"
         "下一批钩子沿用起量视频验证有效的句式，数字只用数据里出现过的真实数字，"
-        "没给数字就不要写数字；每条钩子 1 句话。"
+        "没给数字就不要写数字；每条钩子 1 句话；预算分配方向写进 next_actions"
+        "的 reason 里，不要单独写投放策略长文。"
     )
     result = _llm_json(prompt, app_config=app_config)
+    material = result.get("material_layer") or {}
+    budget = result.get("budget_layer") or {}
     top_common = [str(x).strip() for x in (result.get("top_common") or []) if str(x).strip()][:3]
     weak_common = [str(x).strip() for x in (result.get("weak_common") or []) if str(x).strip()][:2]
     next_hooks = [str(x).strip() for x in (result.get("next_hooks") or []) if str(x).strip()][:5]
     if not top_common or not next_hooks:
         raise ViralRemakeError("复盘结果为空，请换一种写法粘贴数据后重试")
+    next_actions = []
+    for item in (result.get("next_actions") or []):
+        if not isinstance(item, dict):
+            continue
+        video = str(item.get("video") or "").strip()
+        action = str(item.get("action") or "").strip()
+        if video and action in ("保留", "停掉", "加预算"):
+            next_actions.append(
+                {
+                    "video": video,
+                    "action": action,
+                    "reason": str(item.get("reason") or "").strip(),
+                }
+            )
     return {
+        "material_layer": {
+            "winners": [
+                str(x).strip()
+                for x in (material.get("winners") or [])
+                if str(x).strip()
+            ],
+            "declining": [
+                str(x).strip()
+                for x in (material.get("declining") or [])
+                if str(x).strip()
+            ],
+        },
+        "budget_layer": {
+            "waste": [
+                str(x).strip()
+                for x in (budget.get("waste") or [])
+                if str(x).strip()
+            ],
+            "notes": [
+                str(x).strip()
+                for x in (budget.get("notes") or [])
+                if str(x).strip()
+            ],
+        },
+        "next_actions": next_actions,
         "top_common": top_common,
         "weak_common": weak_common,
         "next_hooks": next_hooks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 竞品批量对比：多条 TikTok 链接逐条分析 + 广告文案直贴，汇总成对比表
+# ---------------------------------------------------------------------------
+
+MAX_COMPETITOR_LINKS = 5
+
+
+def parse_competitor_links(text: str) -> tuple[list[str], int]:
+    """解析用户粘贴的多条竞品链接（每行一条）。
+
+    返回 (TikTok 链接列表, 跳过的行数)。只收 TikTok 链接，其余行跳过不报错；
+    链接去重、保留粘贴顺序；超过上限只取前 MAX_COMPETITOR_LINKS 条。
+    """
+    links: list[str] = []
+    skipped = 0
+    for line in (text or "").splitlines():
+        cleaned = line.strip().strip(",;")
+        if not cleaned:
+            continue
+        if is_tiktok_url(cleaned):
+            if cleaned not in links:
+                links.append(cleaned)
+        else:
+            skipped += 1
+    if len(links) > MAX_COMPETITOR_LINKS:
+        skipped += len(links) - MAX_COMPETITOR_LINKS
+        links = links[:MAX_COMPETITOR_LINKS]
+    return links, skipped
+
+
+def analyze_competitor_batch(
+    urls: list[str], app_config=None
+) -> list[dict]:
+    """逐条分析多条竞品 TikTok 链接，复用 analyze_tiktok_url。
+
+    每条结果 {"url", "ok", "analysis", "metadata", "error"}：
+    某条下载/分析失败只记 error，不中断其余条。调用方按 ok 分流展示。
+    空列表直接返回 []，不调模型。
+    """
+    results: list[dict] = []
+    for url in urls or []:
+        try:
+            result = analyze_tiktok_url(url, app_config=app_config)
+            results.append(
+                {
+                    "url": url,
+                    "ok": True,
+                    "analysis": result.get("analysis") or {},
+                    "metadata": result.get("metadata") or {},
+                    "error": "",
+                }
+            )
+        except ViralRemakeError as exc:
+            logger.warning(f"competitor analysis failed: url={url}, error={exc}")
+            results.append(
+                {
+                    "url": url,
+                    "ok": False,
+                    "analysis": {},
+                    "metadata": {},
+                    "error": str(exc),
+                }
+            )
+        except Exception as exc:
+            logger.exception(f"competitor analysis failed: url={url}, error={exc}")
+            results.append(
+                {
+                    "url": url,
+                    "ok": False,
+                    "analysis": {},
+                    "metadata": {},
+                    "error": f"分析失败：{exc}",
+                }
+            )
+    return results
+
+
+def compare_competitors(
+    items: list[dict],
+    ad_texts: list[str] | None = None,
+    app_config=None,
+) -> dict:
+    """把多条竞品分析 + 直贴的广告文案汇总成一张对比表。
+
+    items 是 analyze_competitor_batch 的结果列表（只取 ok 的条目）；
+    ad_texts 是用户直接粘贴的竞品广告文案（没有视频链接时用）。
+    两者至少要有一个有效来源，否则抛错。返回
+    {"rows": [{"source", "hook_formula", "selling_point", "material_form",
+               "cta"}], "common_hooks": [...], "selling_point_gaps": [...],
+     "summary": "一句话共性结论"}。
+    不登录、不爬取 Meta Ads Library、不接任何广告库 API。
+    """
+    sources: list[str] = []
+    ok_items = [item for item in (items or []) if item.get("ok")]
+    for index, item in enumerate(ok_items, start=1):
+        analysis = item.get("analysis") or {}
+        metadata = item.get("metadata") or {}
+        shots = analysis.get("shots") or []
+        shot_brief = "；".join(
+            f"{shot.get('start', '')}-{shot.get('end', '')}秒："
+            f"{shot.get('narration_role', '')}"
+            for shot in shots[:6]
+        )
+        sources.append(
+            f"竞品视频{index}（{item.get('url', '')}）\n"
+            f"标题：{metadata.get('title', '')} 作者：{metadata.get('author_name', '')}\n"
+            f"钩子：{analysis.get('hook', '')}\n"
+            f"结构：{analysis.get('structure', '')}\n"
+            f"分镜：{shot_brief}\n"
+            f"字幕风格：{analysis.get('subtitle_style', '')} "
+            f"音乐氛围：{analysis.get('music_mood', '')}\n"
+            f"结尾号召：{analysis.get('cta', '')}\n"
+            f"爆款点：{'；'.join(analysis.get('viral_points') or [])}"
+        )
+    ad_texts = [str(t).strip() for t in (ad_texts or []) if str(t or "").strip()]
+    for index, text in enumerate(ad_texts, start=1):
+        sources.append(f"竞品广告文案{index}（只有文案，无视频）：\n{text[:2000]}")
+    if not sources:
+        raise ViralRemakeError(
+            "没有可对比的竞品：请先粘贴竞品链接并分析成功，或直接粘贴竞品广告文案"
+        )
+    prompt = (
+        "你是一位短视频竞品调研专家。只看下面提供的竞品素材（视频分析摘要"
+        "和/或广告文案原文），不要编造来源里没有的信息。只输出合法 JSON，"
+        "不要加 markdown 代码围栏，不要输出 JSON 之外的文字。\n"
+        "竞品素材：\n"
+        + "\n\n".join(sources)
+        + "\n输出 JSON 结构：\n"
+        "{\n"
+        '  "rows": [{"source": "竞品视频1/广告文案1", '
+        '"hook_formula": "钩子句式，如：断言式/点名人群/反常识/数字结果/身份自述", '
+        '"selling_point": "主打卖点", "material_form": "素材形式，如：真人出镜口播/录屏演示/产品特写", '
+        '"cta": "转化引导"}],\n'
+        '  "common_hooks": ["大家都在用的钩子类型"],\n'
+        '  "selling_point_gaps": ["都没讲的卖点空缺"],\n'
+        '  "summary": "一句话共性结论"\n'
+        "}\n"
+        "要求：rows 每条来源一行，顺序与上面来源顺序一致；没有视频、只看"
+        "文案的来源，material_form 写“仅文案，未见视频”；共性结论只说来源"
+        "里反复出现的规律，卖点空缺只说大家都没提到的方向。"
+    )
+    result = _llm_json(prompt, app_config=app_config)
+    rows = []
+    for row in (result.get("rows") or []):
+        if not isinstance(row, dict):
+            continue
+        rows.append(
+            {
+                "source": str(row.get("source") or "").strip(),
+                "hook_formula": str(row.get("hook_formula") or "").strip(),
+                "selling_point": str(row.get("selling_point") or "").strip(),
+                "material_form": str(row.get("material_form") or "").strip(),
+                "cta": str(row.get("cta") or "").strip(),
+            }
+        )
+    if not rows:
+        raise ViralRemakeError("竞品对比结果为空，请重试")
+    return {
+        "rows": rows,
+        "common_hooks": [
+            str(x).strip() for x in (result.get("common_hooks") or []) if str(x).strip()
+        ],
+        "selling_point_gaps": [
+            str(x).strip()
+            for x in (result.get("selling_point_gaps") or [])
+            if str(x).strip()
+        ],
+        "summary": str(result.get("summary") or "").strip(),
     }
