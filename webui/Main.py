@@ -64,6 +64,7 @@ from app.services import (
     subtitle,
     useapi,
     video,
+    viral_remake,
     volcengine_seedance,
     voice,
     webui_task,
@@ -10063,6 +10064,242 @@ def _render_generation_controls(
     return start_button
 
 
+def _render_viral_remake_section(params):
+    """爆款视频复刻：贴 TikTok 链接分析思路，换自己的产品重新生成。
+
+    放在主生成表单下方，不改主流程。只复刻爆款的结构和节奏（钩子、结构、
+    分镜、结尾号召），不搬运原片画面、音乐和原文案。分析走 Gemini 免费额度；
+    点“生成复刻视频”后走同一套 webui_task.submit_generation 流水线，计一次
+    视频生成额度。
+    """
+    st.divider()
+    st.subheader("🔥 爆款视频复刻")
+    st.caption(
+        "三步：① 粘 TikTok 链接点“分析爆款”（链接下载失败可直接上传原视频文件兜底）"
+        "→ ② 填产品信息、上传产品照片/视频、生成复刻文案 → "
+        "③ 点“生成复刻视频”。分析约 1-3 分钟，原片 60 秒以内效果最好。"
+    )
+
+    # ---- 第一步：分析爆款 ----
+    st.write("第一步：分析爆款")
+    st.text_input(
+        "TikTok 视频链接",
+        placeholder="https://www.tiktok.com/@xxx/video/xxx",
+        key="viral_remake_tiktok_url",
+    )
+    st.file_uploader(
+        "或直接上传参考视频文件（链接下载失败时用这个兜底）",
+        type=["mp4", "mov", "webm"],
+        accept_multiple_files=False,
+        key="viral_remake_reference_upload",
+    )
+    if st.button("分析爆款", key="viral_remake_analyze_btn", use_container_width=True):
+        tiktok_url = (st.session_state.get("viral_remake_tiktok_url") or "").strip()
+        reference_file = st.session_state.get("viral_remake_reference_upload")
+        if not tiktok_url and reference_file is None:
+            st.error("请先粘贴 TikTok 链接，或直接上传参考视频文件")
+        else:
+            with st.spinner("正在分析爆款思路，请稍等 1-3 分钟…"):
+                try:
+                    if tiktok_url:
+                        result = viral_remake.analyze_tiktok_url(tiktok_url)
+                    else:
+                        suffix = (
+                            os.path.splitext(reference_file.name or "")[1].lower()
+                            or ".mp4"
+                        )
+                        tmp_file = tempfile.NamedTemporaryFile(
+                            delete=False, suffix=suffix
+                        )
+                        try:
+                            tmp_file.write(reference_file.getbuffer())
+                            tmp_file.close()
+                            result = viral_remake.analyze_reference_video(
+                                tmp_file.name,
+                                metadata={"title": reference_file.name},
+                            )
+                        finally:
+                            try:
+                                os.unlink(tmp_file.name)
+                            except OSError:
+                                pass
+                    st.session_state["viral_remake_result"] = result
+                    st.session_state.pop("viral_remake_script", None)
+                    st.success("分析完成，可以往下填产品信息了")
+                except viral_remake.ViralRemakeError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    logger.exception(f"viral remake analysis failed: {exc}")
+                    st.error(f"分析失败：{exc}")
+
+    result = st.session_state.get("viral_remake_result")
+    if result:
+        analysis = result.get("analysis") or {}
+        metadata = result.get("metadata") or {}
+        title = (metadata.get("title") or "").strip()
+        author = (metadata.get("author_name") or "").strip()
+        with st.container(border=True):
+            st.write("爆款分析卡")
+            if title:
+                st.markdown(f"**原片标题：**{title}")
+            if author:
+                st.markdown(f"**原片作者：**{author}")
+            if analysis.get("hook"):
+                st.markdown(f"**钩子（前 3 秒）：**{analysis['hook']}")
+            if analysis.get("structure"):
+                st.markdown(f"**整体结构：**{analysis['structure']}")
+            if analysis.get("pace"):
+                st.markdown(f"**节奏：**{analysis['pace']}")
+            if analysis.get("subtitle_style"):
+                st.markdown(f"**字幕风格：**{analysis['subtitle_style']}")
+            if analysis.get("music_mood"):
+                st.markdown(f"**音乐氛围：**{analysis['music_mood']}")
+            if analysis.get("cta"):
+                st.markdown(f"**结尾号召：**{analysis['cta']}")
+            viral_points = analysis.get("viral_points") or []
+            if viral_points:
+                st.markdown("**爆款点：**")
+                for point in viral_points:
+                    st.markdown(f"- {point}")
+            shots = analysis.get("shots") or []
+            if shots:
+                st.markdown("**分镜：**")
+                for shot in shots:
+                    st.markdown(
+                        f"- {shot.get('start', '')}-{shot.get('end', '')} 秒："
+                        f"{shot.get('narration_role', '')}｜"
+                        f"{shot.get('visual', '')}"
+                    )
+
+    # ---- 第二步：产品信息 + 复刻文案 ----
+    st.write("第二步：你的产品和复刻文案")
+    st.text_input(
+        "产品名称",
+        placeholder="例如：黑兰花香水",
+        key="viral_remake_product_name",
+    )
+    st.text_area(
+        "产品卖点",
+        placeholder="例如：木质花香、留香 8 小时、适合约会…",
+        height=80,
+        key="viral_remake_selling_points",
+    )
+    st.text_area(
+        "附加提示词（想改什么就写什么）",
+        placeholder="例如：语气更直接一点，结尾加一句‘点我主页看测评’",
+        height=80,
+        key="viral_remake_extra_prompt",
+    )
+    st.file_uploader(
+        "上传产品照片/视频（复刻成片就用这些做画面）",
+        type=["jpg", "jpeg", "png", "bmp", "mp4", "mov", "webm"],
+        accept_multiple_files=True,
+        key="viral_remake_product_files",
+    )
+    if st.button("生成复刻文案", key="viral_remake_script_btn", use_container_width=True):
+        if not result:
+            st.error("请先点“分析爆款”，拿到分析结果再生成文案")
+        else:
+            product_name = (
+                st.session_state.get("viral_remake_product_name") or ""
+            ).strip()
+            with st.spinner("正在按爆款结构写复刻文案…"):
+                try:
+                    script = viral_remake.build_remake_script(
+                        analysis=result.get("analysis") or {},
+                        product_name=product_name,
+                        selling_points=st.session_state.get(
+                            "viral_remake_selling_points", ""
+                        ),
+                        extra_prompt=st.session_state.get(
+                            "viral_remake_extra_prompt", ""
+                        ),
+                    )
+                    st.session_state["viral_remake_script"] = script
+                    st.success("复刻文案已生成，可在下方直接修改")
+                except viral_remake.ViralRemakeError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    logger.exception(f"viral remake script failed: {exc}")
+                    st.error(f"文案生成失败：{exc}")
+
+    st.text_area(
+        "复刻文案（可直接修改，生成视频就用这段）",
+        height=180,
+        key="viral_remake_script",
+    )
+
+    # ---- 第三步：生成复刻视频（复用现有流水线） ----
+    st.write("第三步：生成复刻视频")
+    st.caption("用上方页面配好的配音、字幕、音乐设置生成，计一次视频生成额度。")
+    generation_busy = webui_task.has_active_generations()
+    if st.button(
+        "生成复刻视频",
+        key="viral_remake_generate_btn",
+        type="primary",
+        use_container_width=True,
+        disabled=generation_busy,
+    ):
+        script = (st.session_state.get("viral_remake_script") or "").strip()
+        product_name = (
+            st.session_state.get("viral_remake_product_name") or ""
+        ).strip()
+        product_files = st.session_state.get("viral_remake_product_files") or []
+        saved_materials = st.session_state.get("local_video_materials") or []
+        if not result:
+            st.error("请先点“分析爆款”")
+        elif not script:
+            st.error("请先点“生成复刻文案”")
+        elif not product_files and not saved_materials:
+            st.error("请先上传产品照片/视频")
+        else:
+            try:
+                _save_runtime_config()
+                task_id = str(uuid4())
+                remake_params = params.model_copy(deep=True)
+                remake_params.video_subject = product_name or "爆款复刻"
+                remake_params.video_script = script
+                remake_params.video_source = "local"
+                if product_files:
+                    materials, persisted = _save_uploaded_local_materials(
+                        product_files
+                    )
+                    remake_params.video_materials = materials
+                    st.session_state["local_video_materials"] = persisted
+                else:
+                    remake_params.video_materials = []
+                    for entry in saved_materials:
+                        m = MaterialInfo()
+                        m.provider = entry.get("provider", "local")
+                        m.url = entry.get("url", "")
+                        m.duration = entry.get("duration", 0)
+                        if m.url:
+                            remake_params.video_materials.append(m)
+                _add_active_generation_task(
+                    task_id, subject=remake_params.video_subject
+                )
+                submitted_task_id = webui_task.submit_generation(
+                    task_id=task_id,
+                    params=remake_params,
+                    capture_logs=not config.ui.get("hide_log", False),
+                )
+                if isinstance(submitted_task_id, str) and submitted_task_id != task_id:
+                    _remove_active_generation_task(task_id)
+                    task_id = submitted_task_id
+                    _add_active_generation_task(
+                        task_id, subject=remake_params.video_subject
+                    )
+                st.session_state["current_generation_task_id"] = task_id
+                st.query_params["generation_task"] = task_id
+                st.toast("复刻视频已提交生成")
+                if webui_task.is_generation_active(task_id):
+                    st.rerun()
+            except Exception as exc:
+                _remove_active_generation_task(task_id)
+                logger.exception(f"viral remake generation failed: {exc}")
+                st.error(f"提交生成失败：{exc}")
+
+
 def _render_application():
     """按固定顺序渲染顶部栏、弹窗、生成表单和任务结果。"""
     _render_top_bar()
@@ -10108,6 +10345,8 @@ def _render_application():
         uploaded_bgm_file,
         voice_mode,
     )
+
+    _render_viral_remake_section(params)
 
     # 生成分支在启动后台线程前已经请求过保存。普通控件交互继续请求非阻塞保存；
     # 如果后台任务正在使用配置，配置层会在任务结束时自动应用并落盘最新值。
