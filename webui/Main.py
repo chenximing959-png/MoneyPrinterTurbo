@@ -1939,10 +1939,63 @@ support_locales = [
 # -----------------------------------------------------------------------------
 
 
+def _seed_system_cjk_font(font_dir):
+    """云端部署没有二进制字体文件时，从系统字体目录补一个 CJK 字体。
+
+    Streamlit Cloud 的 packages.txt 装了 fonts-noto-cjk，系统字体目录里
+    应有 NotoSansCJK 系列。只在字体目录完全没有 .ttf/.ttc 时才补种，
+    复制后的文件就在 resource/fonts/ 内，下游渲染仍用相对路径解析，
+    不走绝对路径。任何一步失败都静默返回，绝不能让页面崩掉。
+    """
+    try:
+        target = Path(font_dir)
+        existing = [
+            p
+            for p in target.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".ttf", ".ttc")
+        ]
+        if existing:
+            return
+        system_root = Path("/usr/share/fonts")
+        candidates = [
+            p
+            for p in system_root.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".ttf", ".ttc")
+        ]
+
+        def _priority(path):
+            name = path.name
+            if name == "NotoSansCJK-Regular.ttc":
+                return 0
+            if name.startswith("NotoSansCJK") and name.endswith(".ttc"):
+                return 1
+            if "CJK" in name:
+                return 2
+            return 3
+
+        candidates.sort(key=lambda p: (_priority(p), p.name))
+        for src in candidates:
+            if _priority(src) > 2:
+                # 只补 CJK 字体，非 CJK 字体渲染不了中文，复制了也没用。
+                continue
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, target / src.name)
+                return
+            except Exception:
+                continue
+    except Exception:
+        return
+
+
 @st.cache_data(ttl=30, show_spinner=False)
 def get_all_fonts():
     # 字体目录很少变化，但 Streamlit 每次控件交互都会 rerun 页面。短周期缓存
     # 可以避免连续重复 os.walk，同时保证新增字体后最多 30 秒即可被发现。
+    try:
+        _seed_system_cjk_font(font_dir)
+    except Exception:
+        pass
     fonts = []
     for root, dirs, files in os.walk(font_dir):
         for file in files:
@@ -9142,20 +9195,27 @@ def _render_subtitle_settings(panel, params):
             _set_runtime_config("ui", "subtitle_enabled", params.subtitle_enabled)
             subtitle_settings_disabled = not params.subtitle_enabled
             font_names = get_all_fonts()
-            saved_font_name = config.ui.get(
-                "font_name", DEFAULT_SUBTITLE_SETTINGS["font_name"]
-            )
-            saved_font_name_index = 0
-            if saved_font_name in font_names:
-                saved_font_name_index = font_names.index(saved_font_name)
-            params.font_name = stable_selectbox(
-                tr("Font"),
-                options=font_names,
-                default_value=font_names[saved_font_name_index] if font_names else "",
-                key="font_name_select",
-                disabled=subtitle_settings_disabled,
-            )
-            _set_runtime_config("ui", "font_name", params.font_name)
+            if not font_names:
+                # 字体目录为空时不调用下拉框，否则 stable_selectbox 会抛
+                # ValueError，导致字幕设置及下方内容全部无法渲染。
+                st.warning(tr("No subtitle fonts available"))
+                params.font_name = ""
+                _set_runtime_config("ui", "font_name", params.font_name)
+            else:
+                saved_font_name = config.ui.get(
+                    "font_name", DEFAULT_SUBTITLE_SETTINGS["font_name"]
+                )
+                saved_font_name_index = 0
+                if saved_font_name in font_names:
+                    saved_font_name_index = font_names.index(saved_font_name)
+                params.font_name = stable_selectbox(
+                    tr("Font"),
+                    options=font_names,
+                    default_value=font_names[saved_font_name_index],
+                    key="font_name_select",
+                    disabled=subtitle_settings_disabled,
+                )
+                _set_runtime_config("ui", "font_name", params.font_name)
 
             subtitle_positions = [
                 (tr("Top"), "top"),
