@@ -10170,6 +10170,179 @@ def _render_viral_remake_section(params):
                         f"{shot.get('narration_role', '')}｜"
                         f"{shot.get('visual', '')}"
                     )
+            try:
+                split = viral_remake.split_hook_demo(analysis)
+                hook_seg = split.get("hook_segment") or {}
+                demo_seg = split.get("demo_segment") or {}
+                st.markdown("**钩子 + 演示拆分：**")
+                if hook_seg.get("original_line"):
+                    st.markdown(f"- 钩子（前 3 秒）：{hook_seg['original_line']}")
+                demo_steps = demo_seg.get("steps") or []
+                if demo_steps:
+                    st.markdown(f"- 演示（{len(demo_steps)} 步）：{demo_steps[0]}")
+                    for step in demo_steps[1:]:
+                        st.markdown(f"  - {step}")
+            except viral_remake.ViralRemakeError:
+                pass
+
+    # ---- 批量钩子：一个演示，五个开头 ----
+    st.write("批量钩子：一个演示，五个开头")
+    st.caption("演示文案只写一次，5 条钩子各配同一段演示；数字只写你给的真实数字。")
+    if st.button(
+        "一键生成 5 条钩子", key="viral_hooks_btn", use_container_width=True
+    ):
+        if not result:
+            st.error("请先点“分析爆款”，拿到分析结果再生成钩子")
+        else:
+            product_name = (
+                st.session_state.get("viral_remake_product_name") or ""
+            ).strip()
+            with st.spinner("正在写 5 条钩子 + 演示文案…"):
+                try:
+                    batch = viral_remake.generate_hook_batch(
+                        analysis=result.get("analysis") or {},
+                        product_name=product_name,
+                        selling_points=st.session_state.get(
+                            "viral_remake_selling_points", ""
+                        ),
+                        extra_prompt=st.session_state.get(
+                            "viral_remake_extra_prompt", ""
+                        ),
+                    )
+                    st.session_state["viral_hook_batch"] = batch
+                    st.success("5 条钩子已生成，选一条就能替换下面的复刻文案")
+                except viral_remake.ViralRemakeError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    logger.exception(f"viral hook batch failed: {exc}")
+                    st.error(f"钩子生成失败：{exc}")
+    hook_batch = st.session_state.get("viral_hook_batch") or {}
+    hooks = hook_batch.get("hooks") or []
+    if hooks:
+        for index, item in enumerate(hooks):
+            with st.expander(
+                f"{index + 1}. 【{item.get('formula', '')}】{item.get('hook', '')}",
+                expanded=(index == 0),
+            ):
+                st.write(item.get("script") or "")
+        pick = st.selectbox(
+            "选择要用的钩子版本",
+            options=list(range(len(hooks))),
+            format_func=lambda i: (
+                f"{i + 1}. 【{hooks[i].get('formula', '')}】"
+                f"{hooks[i].get('hook', '')}"
+            ),
+            key="viral_hook_pick",
+        )
+        if st.button(
+            "用这条钩子替换复刻文案",
+            key="viral_hook_apply_btn",
+            use_container_width=True,
+        ):
+            st.session_state["viral_remake_script"] = hooks[pick].get(
+                "script", ""
+            )
+            st.success("已替换，下方复刻文案就是这条，可直接修改或生成视频")
+
+    # ---- 角色卡：从爆款截图提人物特征，换一张新脸 ----
+    st.write("角色卡：照爆款造一个像普通人的新角色")
+    st.caption(
+        "从参考视频前几帧提人物特征（年龄、穿着、场景、机位、光线），"
+        "五官换成一个新的人；角色图不由程序生成，用你上传的定妆照。"
+    )
+    if st.button("生成角色卡", key="viral_character_btn", use_container_width=True):
+        tiktok_url = (
+            st.session_state.get("viral_remake_tiktok_url") or ""
+        ).strip()
+        reference_file = st.session_state.get("viral_remake_reference_upload")
+        if not tiktok_url and reference_file is None:
+            st.error("请先粘贴 TikTok 链接，或直接上传参考视频文件")
+        else:
+            with st.spinner("正在从爆款截图提炼角色特征…"):
+                tmpdir = None
+                try:
+                    if reference_file is not None:
+                        suffix = (
+                            os.path.splitext(reference_file.name or "")[1].lower()
+                            or ".mp4"
+                        )
+                        tmp_file = tempfile.NamedTemporaryFile(
+                            delete=False, suffix=suffix
+                        )
+                        try:
+                            tmp_file.write(reference_file.getbuffer())
+                            tmp_file.close()
+                            card = viral_remake.build_character_card(tmp_file.name)
+                        finally:
+                            try:
+                                os.unlink(tmp_file.name)
+                            except OSError:
+                                pass
+                    else:
+                        tmpdir = tempfile.mkdtemp(prefix="viral_character_")
+                        video_path = viral_remake.download_tiktok_video(
+                            tiktok_url, tmpdir
+                        )
+                        card = viral_remake.build_character_card(
+                            str(video_path)
+                        )
+                    st.session_state["viral_character_card"] = card
+                    st.session_state["viral_character_json"] = json.dumps(
+                        card, ensure_ascii=False, indent=2
+                    )
+                    st.success("角色卡已生成，可在下方直接修改后保存")
+                except viral_remake.ViralRemakeError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    logger.exception(f"viral character card failed: {exc}")
+                    st.error(f"角色卡生成失败：{exc}")
+                finally:
+                    if tmpdir:
+                        shutil.rmtree(tmpdir, ignore_errors=True)
+    if st.session_state.get("viral_character_card"):
+        st.text_area(
+            "角色卡 JSON（可直接修改）",
+            height=220,
+            key="viral_character_json",
+        )
+        st.text_input(
+            "角色卡名称",
+            placeholder="例如：Kenzie",
+            key="viral_character_name",
+        )
+        if st.button(
+            "保存角色卡", key="viral_character_save_btn", use_container_width=True
+        ):
+            raw_json = (
+                st.session_state.get("viral_character_json") or ""
+            ).strip()
+            card_name = (
+                st.session_state.get("viral_character_name") or ""
+            ).strip() or "未命名角色"
+            try:
+                card = json.loads(raw_json)
+                if not isinstance(card, dict):
+                    raise ValueError("角色卡不是 JSON 对象")
+                saved = list(st.session_state.get("viral_character_cards") or [])
+                saved.append({"name": card_name, "card": card})
+                st.session_state["viral_character_cards"] = saved
+                st.success(f"角色卡“{card_name}”已保存，下次复刻可直接选")
+            except (ValueError, json.JSONDecodeError):
+                st.error("角色卡 JSON 格式不对，请检查后重新保存")
+    saved_cards = st.session_state.get("viral_character_cards") or []
+    if saved_cards:
+        names = [entry.get("name", "") for entry in saved_cards]
+        st.selectbox(
+            "已存角色卡（选一张，用在本次复刻）",
+            options=["不使用角色卡"] + names,
+            key="viral_character_pick",
+        )
+    st.file_uploader(
+        "上传该角色的定妆照（开口画面就用这张）",
+        type=["jpg", "jpeg", "png", "bmp"],
+        accept_multiple_files=False,
+        key="viral_character_photo",
+    )
 
     # ---- 第二步：产品信息 + 复刻文案 ----
     st.write("第二步：你的产品和复刻文案")
@@ -10245,12 +10418,18 @@ def _render_viral_remake_section(params):
             st.session_state.get("viral_remake_product_name") or ""
         ).strip()
         product_files = st.session_state.get("viral_remake_product_files") or []
+        portrait_file = st.session_state.get("viral_character_photo")
+        # 有角色定妆照时把它放在第一个画面素材：开口画面就是这张脸。
+        material_files = (
+            ([portrait_file] if portrait_file is not None else [])
+            + list(product_files)
+        )
         saved_materials = st.session_state.get("local_video_materials") or []
         if not result:
             st.error("请先点“分析爆款”")
         elif not script:
             st.error("请先点“生成复刻文案”")
-        elif not product_files and not saved_materials:
+        elif not material_files and not saved_materials:
             st.error("请先上传产品照片/视频")
         else:
             try:
@@ -10260,9 +10439,9 @@ def _render_viral_remake_section(params):
                 remake_params.video_subject = product_name or "爆款复刻"
                 remake_params.video_script = script
                 remake_params.video_source = "local"
-                if product_files:
+                if material_files:
                     materials, persisted = _save_uploaded_local_materials(
-                        product_files
+                        material_files
                     )
                     remake_params.video_materials = materials
                     st.session_state["local_video_materials"] = persisted
@@ -10298,6 +10477,55 @@ def _render_viral_remake_section(params):
                 _remove_active_generation_task(task_id)
                 logger.exception(f"viral remake generation failed: {exc}")
                 st.error(f"提交生成失败：{exc}")
+
+    # ---- 复盘：看数据，定下一批钩子 ----
+    st.divider()
+    st.write("复盘：看数据，定下一批拍什么")
+    st.caption("把各条视频的数据粘贴进来，只做文本分析，不拉取任何平台数据。")
+    st.text_area(
+        "各条视频的数据（每行一条）",
+        placeholder=(
+            "示例：\n"
+            "钩子A“ChatGPT能剪视频了” | 播放 12000 | 点赞 300 | 评论 25 | 分享 40\n"
+            "钩子B“给每天开3个会的人” | 播放 800 | 点赞 20 | 评论 1 | 分享 2"
+        ),
+        height=140,
+        key="viral_review_stats",
+    )
+    if st.button("分析复盘", key="viral_review_btn", use_container_width=True):
+        stats_text = (st.session_state.get("viral_review_stats") or "").strip()
+        if not stats_text:
+            st.error("请先粘贴各条视频的数据，每行一条")
+        else:
+            with st.spinner("正在复盘数据…"):
+                try:
+                    review = viral_remake.analyze_review(stats_text)
+                    st.session_state["viral_review_result"] = review
+                    st.success("复盘完成，下一批钩子在下方")
+                except viral_remake.ViralRemakeError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    logger.exception(f"viral review failed: {exc}")
+                    st.error(f"复盘失败：{exc}")
+    review = st.session_state.get("viral_review_result") or {}
+    if review:
+        with st.container(border=True):
+            st.write("复盘结果")
+            top_common = review.get("top_common") or []
+            if top_common:
+                st.markdown("**起量视频的共性：**")
+                for point in top_common:
+                    st.markdown(f"- {point}")
+            weak_common = review.get("weak_common") or []
+            if weak_common:
+                st.markdown("**拉胯视频的共性：**")
+                for point in weak_common:
+                    st.markdown(f"- {point}")
+            next_hooks = review.get("next_hooks") or []
+            if next_hooks:
+                st.markdown("**下一批 5 条钩子：**")
+                for index, hook in enumerate(next_hooks, start=1):
+                    st.markdown(f"{index}. {hook}")
 
 
 def _render_application():

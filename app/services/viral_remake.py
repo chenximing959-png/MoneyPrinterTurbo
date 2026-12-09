@@ -1,14 +1,22 @@
 """爆款视频复刻：分析 TikTok 爆款的思路与结构，用自己的产品复刻同款。
 
 流程（全部免费，复用已配好的服务）：
-1. 粘贴 TikTok 链接 -> oEmbed 拿标题/作者/描述，再用 yt-dlp 下载原视频。
-   下载失败时报错并提示改用“直接上传视频文件”兜底。
+1. 粘贴 TikTok 链接 -> oEmbed 拿标题/作者/描述，再用 yt-dlp 下载原视频；
+   TikTok CDN 拦直连时走 tikwm 免费接口兜底；都失败才报错并提示改用
+   “直接上传视频文件”。
 2. 分析 -> ffmpeg 每 2 秒抽一帧（最多 10 帧，480p），音频用 faster-whisper
    tiny 模型转录，再把关键帧 + 转录文本发给已配置的 Gemini 做视觉分析，
    输出结构化 JSON：钩子、结构、分镜、节奏、字幕风格、音乐氛围、结尾号召、
    爆款点。
 3. 复刻 -> 按分析出的结构/镜数/时长，用现有 llm.generate_script 生成新文案，
    注入用户产品信息和附加提示词，输出可直接进现有生成流水线的 video_script。
+4. 批量钩子 -> 把分析拆成钩子段（前 3 秒）+ 演示段（产品怎么用），演示文案
+   只写一次，钩子按 5 种句式各写一条，每条钩子配同一段演示，输出 5 份完整口播。
+5. 角色卡 -> 从关键帧用 Gemini 视觉提人物特征，输出一份角色 JSON（年龄段、
+   穿着、场景、机位、光线等），五官换成一个新的人；角色图只用用户上传的
+   定妆照，不调用任何付费生图模型。
+6. 复盘 -> 用户粘贴各条视频的播放/点赞/评论/分享数据，Gemini 文本分析给
+   出起量共性、拉胯共性和下一批 5 条钩子；不拉取任何平台数据。
 
 只复刻思路和结构：不照搬原片画面、音乐和口播原文；分析用的原视频和关键帧
 只放在临时目录，分析完即删，不进入生成素材。
@@ -376,9 +384,21 @@ _ANALYSIS_SYSTEM_PROMPT = """你是一位短视频爆款拆解专家。只分析
   "subtitle_style": "字幕风格（一句话）",
   "music_mood": "音乐氛围（一句话）",
   "cta": "结尾号召（一句话：它怎么引导点赞/关注/购买）",
-  "viral_points": ["爆款点1", "爆款点2", "爆款点3"]
+  "viral_points": ["爆款点1", "爆款点2", "爆款点3"],
+  "hook_segment": {
+    "original_line": "钩子段原话大意（一句话，不要照搬原文）",
+    "formula": "钩子句式，如：断言式/点名人群/反常识/数字结果/身份自述",
+    "visual": "钩子段画面（一句话：人物、场景、机位）",
+    "duration_seconds": 3
+  },
+  "demo_segment": {
+    "steps": ["演示步骤1：展示产品怎么用", "演示步骤2"],
+    "duration_seconds": 15,
+    "visual_style": "演示段画面风格（一句话：录屏/实拍/特写等）"
+  }
 }
-分镜按时间顺序，覆盖整条视频，镜数 4-10 条。"""
+分镜按时间顺序，覆盖整条视频，镜数 4-10 条。钩子段就是视频前 3 秒左右；
+演示段是钩子之后、展示产品怎么用的部分。"""
 
 
 def analyze_with_gemini(
@@ -549,3 +569,363 @@ def build_remake_script(
     if not (script or "").strip():
         raise ViralRemakeError("复刻文案生成失败，请检查 Gemini 配置后重试")
     return script.strip()
+
+
+# ---------------------------------------------------------------------------
+# 批量钩子：钩子段 + 演示段拆分，一次演示配 5 条钩子
+# ---------------------------------------------------------------------------
+
+HOOK_FORMULAS = [
+    ("断言式", "第一句就是一个让人不信的断言，第二句马上接“看好了”把人留住"),
+    ("点名人群", "开头直接点名一类人，例如“给每天要开 3 个会的人”"),
+    ("反常识", "说一句和常识相反的话，制造“怎么可能”的好奇"),
+    ("数字结果", "用一个具体数字结果开头，只写用户给的真实数字，不编造"),
+    ("身份自述", "一开口先说“我是谁”，用明确身份建立信任"),
+]
+
+_FALLBACK_HOOK_LINES = {
+    "断言式": "{product}居然能做到这样，不信你看完这 3 秒。",
+    "点名人群": "每天都在为{product}纠结的人，这条就是拍给你的。",
+    "反常识": "别再那样用{product}了，真正有效的方法完全反过来。",
+    "数字结果": "用{product}的第一天，我就知道自己回不去了。",
+    "身份自述": "我是一个天天跟{product}打交道的人，先说一句实话。",
+}
+
+
+def split_hook_demo(analysis: dict) -> dict:
+    """把爆款分析拆成钩子段（前 3 秒）+ 演示段（产品怎么用）。
+
+    新版分析自带 hook_segment/demo_segment；旧版分析没有时从分镜里推导：
+    钩子取第一镜，演示取 3 秒之后的分镜。返回
+    {"hook_segment": {...}, "demo_segment": {...}}。
+    """
+    if not isinstance(analysis, dict) or not analysis.get("shots"):
+        raise ViralRemakeError("缺少爆款分析结果，请先点“分析爆款”")
+    shots = analysis.get("shots") or []
+    hook_segment = dict(analysis.get("hook_segment") or {})
+    if not hook_segment:
+        first = shots[0] if shots else {}
+        hook_segment = {
+            "original_line": str(analysis.get("hook") or ""),
+            "formula": "",
+            "visual": str(first.get("visual") or ""),
+            "duration_seconds": 3,
+        }
+    demo_segment = dict(analysis.get("demo_segment") or {})
+    if not demo_segment:
+        demo_shots = []
+        for shot in shots:
+            try:
+                start = float(shot.get("start") or 0)
+            except (TypeError, ValueError):
+                start = 0.0
+            if start >= 3:
+                demo_shots.append(shot)
+        if not demo_shots:
+            demo_shots = shots[1:]
+        steps = [
+            f"{shot.get('narration_role', '')}：{shot.get('visual', '')}".strip("：")
+            for shot in demo_shots
+        ]
+        duration = 0.0
+        for shot in demo_shots:
+            try:
+                duration += max(
+                    0.0,
+                    float(shot.get("end") or 0) - float(shot.get("start") or 0),
+                )
+            except (TypeError, ValueError):
+                continue
+        demo_segment = {
+            "steps": [s for s in steps if s],
+            "duration_seconds": round(duration, 1) or 15,
+            "visual_style": "",
+        }
+    return {"hook_segment": hook_segment, "demo_segment": demo_segment}
+
+
+def _llm_json(prompt: str, app_config=None) -> dict:
+    """调 Gemini 文本接口并解析 JSON 输出。
+
+    失败（未配 Key、额度、格式不对）都转成中文 ViralRemakeError，
+    调用方直接展示给用户。
+    """
+    raw = llm._generate_response(prompt, app_config=app_config)
+    if isinstance(raw, llm._LLMBillingFailure):
+        raise ViralRemakeError(f"大模型调用失败：{raw}，请检查大模型设置后重试")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ViralRemakeError("大模型返回了空结果，请重试")
+    if raw.strip().startswith("Error: "):
+        detail = raw.strip()[len("Error: "):][:200]
+        logger.warning(f"llm json call failed: {detail}")
+        raise ViralRemakeError(f"大模型调用失败：{detail}，请检查大模型设置后重试")
+    try:
+        parsed = json.loads(raw.strip())
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            logger.warning(f"llm json not parseable: {raw[:300]}")
+            raise ViralRemakeError("大模型返回的格式无法解析，请重试")
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            raise ViralRemakeError("大模型返回的格式无法解析，请重试") from exc
+    if not isinstance(parsed, dict):
+        raise ViralRemakeError("大模型返回的格式无法解析，请重试")
+    return parsed
+
+
+def generate_hook_batch(
+    analysis: dict,
+    product_name: str,
+    selling_points: str = "",
+    extra_prompt: str = "",
+    language: str = "zh",
+    app_config=None,
+) -> dict:
+    """一键生成 5 条钩子：演示文案只写一次，5 条钩子各配同一段演示。
+
+    返回 {"demo_script": 演示段口播, "hooks": [{"formula", "hook", "script"}]}，
+    每份 script 都是钩子 + 演示拼成的完整口播，可直接进现有生成流水线。
+    数字只写用户给的真实数字：钩子提示词里写死这一点，没给数字的钩子
+    走不带数字的句式；LLM 仍编数字时，兜底文案里不含数字。
+    """
+    if not isinstance(analysis, dict) or not analysis.get("shots"):
+        raise ViralRemakeError("缺少爆款分析结果，请先点“分析爆款”")
+    product_name = (product_name or "").strip()
+    if not product_name:
+        raise ViralRemakeError("请先填写产品名称")
+    split = split_hook_demo(analysis)
+    demo = split["demo_segment"]
+    demo_shots = []
+    for shot in analysis.get("shots") or []:
+        try:
+            start = float(shot.get("start") or 0)
+        except (TypeError, ValueError):
+            start = 0.0
+        if start >= 3:
+            demo_shots.append(shot)
+    demo_paragraphs = max(
+        llm.MIN_SCRIPT_PARAGRAPH_NUMBER,
+        min(len(demo_shots) if demo_shots else 2, llm.MAX_SCRIPT_PARAGRAPH_NUMBER),
+    )
+    steps = demo.get("steps") or ["按原片演示顺序展示产品怎么用"]
+    steps_text = "\n".join(f"- {step}" for step in steps)
+    demo_prompt = (
+        "只写演示段口播，不要写开头钩子句，不要写“大家好”之类的开场白。"
+        "按下面步骤顺序演示产品怎么用，口语化，每步一小段，"
+        "最后加一句结尾号召。\n"
+        f"原片结尾号召：{analysis.get('cta', '')}\n"
+        f"演示步骤：\n{steps_text}\n"
+        f"演示画面风格：{demo.get('visual_style', '')}\n"
+        f"产品名称：{product_name}\n"
+        f"产品卖点：{(selling_points or '').strip() or '（用户未填，按产品名自行提炼通用卖点）'}\n"
+        f"用户附加要求：{(extra_prompt or '').strip() or '无'}"
+    )
+    demo_script = llm.generate_script(
+        video_subject=product_name,
+        language=language,
+        paragraph_number=demo_paragraphs,
+        video_script_prompt=demo_prompt,
+        app_config=app_config,
+    )
+    if not (demo_script or "").strip():
+        raise ViralRemakeError("演示文案生成失败，请检查 Gemini 配置后重试")
+    demo_script = demo_script.strip()
+
+    formulas_text = "\n".join(
+        f"{index + 1}. {name}：{desc}"
+        for index, (name, desc) in enumerate(HOOK_FORMULAS)
+    )
+    hooks_prompt = (
+        "你是短视频钩子写手。给下面这个产品写 5 条视频开头钩子，每条 1 句话，"
+        "只输出合法 JSON，不要加 markdown 代码围栏，不要输出 JSON 之外的文字。\n"
+        f"产品名称：{product_name}\n"
+        f"产品卖点：{(selling_points or '').strip() or '（未填）'}\n"
+        f"原片钩子写法参考（只学句式，不抄原话）：{analysis.get('hook', '')}\n"
+        f"用户附加要求：{(extra_prompt or '').strip() or '无'}\n"
+        "5 条钩子按下面句式各写一条，顺序固定；数字只写用户在卖点或附加要求里"
+        "给过的真实数字，用户没给数字就不要写任何数字：\n"
+        f"{formulas_text}\n"
+        'JSON 结构：{"hooks": [{"formula": "断言式", "line": "钩子原句"}, ...]}'
+    )
+    try:
+        hooks_data = _llm_json(hooks_prompt, app_config=app_config)
+    except ViralRemakeError as exc:
+        logger.warning(f"hook lines generation failed, using fallbacks: {exc}")
+        hooks_data = {}
+    by_formula: dict[str, str] = {}
+    for item in (hooks_data or {}).get("hooks") or []:
+        if isinstance(item, dict) and str(item.get("line") or "").strip():
+            by_formula[str(item.get("formula") or "").strip()] = str(
+                item["line"]
+            ).strip()
+    hooks = []
+    for name, _desc in HOOK_FORMULAS:
+        line = by_formula.get(name, "")
+        if not line:
+            for key, value in by_formula.items():
+                if name in key or key in name:
+                    line = value
+                    break
+        if not line:
+            line = _FALLBACK_HOOK_LINES[name].format(product=product_name)
+        hooks.append(
+            {
+                "formula": name,
+                "hook": line,
+                "script": f"{line}\n\n{demo_script}",
+            }
+        )
+    return {"demo_script": demo_script, "hooks": hooks}
+
+
+# ---------------------------------------------------------------------------
+# 角色卡：从关键帧提人物特征，输出可复用的角色 JSON
+# ---------------------------------------------------------------------------
+
+_CHARACTER_SYSTEM_PROMPT = """你是一位短视频选角导演。看下面这几张同一条爆款视频的关键帧，
+提炼画面里出镜人物的特征，输出一份“新角色”JSON：气质和原片角色接近，
+但五官必须换成一个新的人，做到“像他又不是他”。只输出合法 JSON，
+不要加 markdown 代码围栏，不要输出 JSON 之外的文字。JSON 结构如下：
+{
+  "age_range": "年龄段，如：25-30岁",
+  "gender_vibe": "性别气质，如：温和的年轻女性",
+  "hairstyle": "发型",
+  "outfit": "穿着",
+  "setting": "场景，如：车内自拍、客厅沙发",
+  "camera": "机位，如：胸口高度手持竖屏",
+  "lighting": "光线，如：自然窗光、偏暖",
+  "skin_texture": "肤质质感，如：自然肤质、有轻微毛孔",
+  "new_face": "一张新的人的五官描述，和原片那张脸明显不同"
+}
+要求：不要往脸上加雀斑、痘印来“装真实”，越加越假；真实感靠光线、
+机位、衣服的褶皱。画面里不要出现文字。"""
+
+_CHARACTER_CARD_KEYS = [
+    "age_range",
+    "gender_vibe",
+    "hairstyle",
+    "outfit",
+    "setting",
+    "camera",
+    "lighting",
+    "skin_texture",
+    "new_face",
+]
+
+
+def build_character_card_from_frames(
+    frames: list[dict],
+    app_config=None,
+) -> dict:
+    """用关键帧调 Gemini 视觉提炼角色卡，返回角色 JSON dict。"""
+    api_key, model_name = _gemini_client_config(app_config)
+    if not frames:
+        raise ViralRemakeError("没有可分析的画面帧，请换一个视频重试")
+    try:
+        from google import genai
+        from google.genai import types
+        from PIL import Image
+    except ImportError as exc:
+        raise ViralRemakeError("角色卡生成依赖缺失（google-genai/Pillow），请联系管理员") from exc
+    contents: list[Any] = ["下面是同一条爆款视频的关键帧，按时间顺序："]
+    for frame in frames[:3]:
+        contents.append(f"第 {frame['timestamp']} 秒画面：")
+        contents.append(Image.open(frame["path"]))
+    contents.append(_CHARACTER_SYSTEM_PROMPT)
+    try:
+        with genai.Client(api_key=api_key) as client:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    temperature=0.4,
+                    max_output_tokens=2048,
+                    response_mime_type="application/json",
+                ),
+            )
+        raw_text = (response.text or "").strip()
+    except Exception as exc:
+        logger.warning(f"gemini character card failed: {exc}")
+        raise ViralRemakeError(f"Gemini 生成角色卡失败：{exc}，请稍后重试") from exc
+    if not raw_text:
+        raise ViralRemakeError("Gemini 返回了空角色卡，请重试")
+    try:
+        card = json.loads(raw_text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+        if not match:
+            raise ViralRemakeError("Gemini 返回的角色卡格式无法解析，请重试")
+        try:
+            card = json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            raise ViralRemakeError("Gemini 返回的角色卡格式无法解析，请重试") from exc
+    if not isinstance(card, dict):
+        raise ViralRemakeError("Gemini 返回的角色卡格式无法解析，请重试")
+    return {key: str(card.get(key) or "") for key in _CHARACTER_CARD_KEYS}
+
+
+def build_character_card(
+    video_path: str | Path,
+    app_config=None,
+) -> dict:
+    """从一条参考视频生成角色卡：抽前 3 帧 + Gemini 视觉提炼。
+
+    只用临时目录，分析完即删；角色图不由这里生成，用户另外上传定妆照。
+    """
+    video_path = Path(video_path)
+    if not video_path.is_file():
+        raise ViralRemakeError("参考视频文件不存在，请重新上传")
+    tmp = Path(tempfile.mkdtemp(prefix="viral_character_"))
+    try:
+        frames = extract_frames(video_path, tmp, max_frames=3)
+        return build_character_card_from_frames(frames, app_config=app_config)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 复盘：用户粘贴各条视频的数据，Gemini 文本分析给下一批钩子
+# ---------------------------------------------------------------------------
+
+def analyze_review(stats_text: str, app_config=None) -> dict:
+    """复盘：按用户粘贴的各条视频数据，输出起量共性、拉胯共性和下一批钩子。
+
+    纯文本分析，不拉取任何平台数据。stats_text 每行一条，含标题/钩子、
+    播放、点赞、评论、分享即可，格式不规整也能分析。返回
+    {"top_common": [...最多3条], "weak_common": [...最多2条],
+     "next_hooks": [...5条]}。
+    """
+    stats_text = (stats_text or "").strip()
+    if not stats_text:
+        raise ViralRemakeError(
+            "请先粘贴各条视频的数据，每行一条：标题/钩子、播放、点赞、评论、分享"
+        )
+    prompt = (
+        "你是一位短视频数据复盘专家。只看下面用户粘贴的各条视频数据，"
+        "不要编造数据里没有的数字和结论。只输出合法 JSON，不要加 markdown "
+        "代码围栏，不要输出 JSON 之外的文字。\n"
+        "各条视频数据（每行一条）：\n"
+        f"{stats_text}\n"
+        "输出 JSON 结构：\n"
+        "{\n"
+        '  "top_common": ["起量视频的共性1", "共性2", "共性3"],\n'
+        '  "weak_common": ["拉胯视频的共性1", "共性2"],\n'
+        '  "next_hooks": ["下一批钩子1", "钩子2", "钩子3", "钩子4", "钩子5"]\n'
+        "}\n"
+        "要求：起量共性最多 3 条，拉胯共性最多 2 条，下一批钩子正好 5 条；"
+        "下一批钩子沿用起量视频验证有效的句式，数字只用数据里出现过的真实数字，"
+        "没给数字就不要写数字；每条钩子 1 句话。"
+    )
+    result = _llm_json(prompt, app_config=app_config)
+    top_common = [str(x).strip() for x in (result.get("top_common") or []) if str(x).strip()][:3]
+    weak_common = [str(x).strip() for x in (result.get("weak_common") or []) if str(x).strip()][:2]
+    next_hooks = [str(x).strip() for x in (result.get("next_hooks") or []) if str(x).strip()][:5]
+    if not top_common or not next_hooks:
+        raise ViralRemakeError("复盘结果为空，请换一种写法粘贴数据后重试")
+    return {
+        "top_common": top_common,
+        "weak_common": weak_common,
+        "next_hooks": next_hooks,
+    }
