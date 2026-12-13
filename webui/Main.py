@@ -10179,6 +10179,7 @@ def _render_viral_remake_section(params):
                                 pass
                     st.session_state["viral_remake_result"] = result
                     st.session_state.pop("viral_remake_script", None)
+                    st.session_state.pop("viral_replica_prompt_pack", None)
                     st.success("分析完成，可以往下填产品信息了")
                 except viral_remake.ViralRemakeError as exc:
                     st.error(str(exc))
@@ -10198,6 +10199,25 @@ def _render_viral_remake_section(params):
                 st.markdown(f"**原片标题：**{title}")
             if author:
                 st.markdown(f"**原片作者：**{author}")
+            media = result.get("media") or {}
+            audio = result.get("audio") or {}
+            scene_cuts = result.get("scene_cuts") or []
+            measure_parts = []
+            if media.get("width") and media.get("height"):
+                measure_parts.append(
+                    f"画幅 {media['width']}x{media['height']}"
+                    + (f"（{media['aspect']}）" if media.get("aspect") else "")
+                )
+            if media.get("duration"):
+                measure_parts.append(f"时长 {media['duration']:.1f} 秒")
+            if media.get("fps"):
+                measure_parts.append(f"{media['fps']} fps")
+            if scene_cuts:
+                measure_parts.append(f"{len(scene_cuts) + 1} 镜")
+            if audio.get("estimated_bpm"):
+                measure_parts.append(f"约 {audio['estimated_bpm']} BPM")
+            if measure_parts:
+                st.markdown("**机器量数：**" + " · ".join(measure_parts))
             if analysis.get("hook"):
                 st.markdown(f"**钩子（前 3 秒）：**{analysis['hook']}")
             if analysis.get("structure"):
@@ -10601,6 +10621,52 @@ def _render_viral_remake_section(params):
         height=180,
         key="viral_remake_script",
     )
+
+    # ---- 复刻提示词包：本地拼装，贴进视频生成工具按段生成 ----
+    st.write("复刻提示词包（贴进视频生成工具按段生成）")
+    st.caption(
+        "按机器量数和分镜本地拼装，不调模型、不占额度：硬数、首帧检查、"
+        "身份锁定块、每段不超过 10 秒的分段提示词。先生成复刻文案再点，"
+        "台词会自动分配到每段。"
+    )
+    if st.button(
+        "生成复刻提示词包", key="viral_prompt_pack_btn", use_container_width=True
+    ):
+        if not result:
+            st.error("请先点“分析爆款”，拿到分析结果再生成提示词包")
+        else:
+            # 身份块与文案口径一致：生成了自己的角色卡就用那张，
+            # 否则用 Mingzi 预设（use_mingzi 时）。
+            persona_card = st.session_state.get("viral_character_card") or (
+                mingzi_card if use_mingzi else None
+            )
+            st.session_state["viral_replica_prompt_pack"] = (
+                viral_remake.build_replica_prompt_pack(
+                    analysis=result.get("analysis") or {},
+                    media=result.get("media") or {},
+                    audio=result.get("audio") or {},
+                    product_name=(
+                        st.session_state.get("viral_remake_product_name") or ""
+                    ).strip(),
+                    script=st.session_state.get("viral_remake_script") or "",
+                    persona_card=persona_card,
+                )
+            )
+            st.success("提示词包已生成，可直接复制或下载")
+    if st.session_state.get("viral_replica_prompt_pack"):
+        st.text_area(
+            "复刻提示词包（可直接修改后复制）",
+            height=320,
+            key="viral_replica_prompt_pack",
+        )
+        st.download_button(
+            "下载提示词包（.md）",
+            data=st.session_state.get("viral_replica_prompt_pack") or "",
+            file_name="replica-prompt-pack.md",
+            mime="text/markdown",
+            key="viral_prompt_pack_download",
+            use_container_width=True,
+        )
 
     # ---- 第三步：生成复刻视频（复用现有流水线） ----
     st.write("第三步：生成复刻视频")

@@ -4,12 +4,18 @@
 1. 粘贴 TikTok 链接 -> oEmbed 拿标题/作者/描述，再用 yt-dlp 下载原视频；
    TikTok CDN 拦直连时走 tikwm 免费接口兜底；都失败才报错并提示改用
    “直接上传视频文件”。
-2. 分析 -> ffmpeg 每 2 秒抽一帧（最多 10 帧，480p），音频用 faster-whisper
-   tiny 模型转录，再把关键帧 + 转录文本发给已配置的 Gemini 做视觉分析，
-   输出结构化 JSON：钩子、结构、分镜、节奏、字幕风格、音乐氛围、结尾号召、
-   爆款点，再加一张素材诊断评分卡（5 个维度逐项打分 0-10 + 理由 + 修改建议）。
+2. 分析 -> 先机器量硬数（ffprobe 画幅/帧率/精确时长、ffmpeg 切镜点、
+   音频节拍峰值/BPM），再按镜抽帧（每镜切点后+镜中点，最多 12 帧，480p），
+   音频用 faster-whisper tiny 模型转录，再把硬数 + 关键帧 + 转录文本发给
+   已配置的 Gemini 做视觉分析，输出结构化 JSON：画面形态分流、钩子、结构、
+   分镜（景别/机位/构图坐标/光线/恒定锚点/动作时间轴）、节奏、字幕风格、
+   音乐氛围、结尾号召、爆款点、负面清单，再加一张素材诊断评分卡
+   （5 个维度逐项打分 0-10 + 理由 + 修改建议）。
 3. 复刻 -> 按分析出的结构/镜数/时长，用现有 llm.generate_script 生成新文案，
-   注入用户产品信息和附加提示词，输出可直接进现有生成流水线的 video_script。
+   注入用户产品信息和附加提示词，输出可直接进现有生成流水线的 video_script；
+   也可本地拼装「复刻提示词包」（build_replica_prompt_pack，不调 LLM）：
+   硬数 + 首帧卫生检查 + 身份锁定块 + 每段 ≤10 秒的分段生成提示词，
+   贴进外部视频生成工具按镜复刻结构与镜头语言。
 4. 批量钩子 -> 把分析拆成钩子段（前 3 秒）+ 演示段（产品怎么用），演示文案
    只写一次，钩子按 5 种句式各写一条，每条钩子配同一段演示，输出 5 份完整口播。
 5. 角色卡 -> 从关键帧用 Gemini 视觉提人物特征，输出一份角色 JSON（年龄段、
@@ -28,17 +34,22 @@
 只复刻思路和结构：不照搬原片画面、音乐和口播原文；分析用的原视频和关键帧
 只放在临时目录，分析完即删，不进入生成素材。
 
-内存注意（Streamlit 免费档 1GB）：视频限 720p 下载、帧数上限 10、转录只用
-tiny 模型、临时文件及时清理；所有失败都返回中文可读错误。
+内存注意（Streamlit 免费档 1GB）：视频限 720p 下载、帧数上限 12、转录只用
+tiny 模型、节拍分析只抽 16k 单声道音频、临时文件及时清理；
+所有失败都返回中文可读错误，量数类函数失败返回空值不中断分析。
 """
 
 import json
+import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
+import wave
+from array import array
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +61,7 @@ from app.models.llm_provider import get_llm_provider
 from app.services import llm
 
 # Streamlit 免费档 1GB 内存：只抽少量小图，转录只用 tiny 模型。
-MAX_ANALYSIS_FRAMES = 10
+MAX_ANALYSIS_FRAMES = 12
 FRAME_INTERVAL_SECONDS = 2
 FRAME_WIDTH = 480
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
@@ -276,22 +287,312 @@ def probe_duration(video_path: str | Path) -> float:
         return 0.0
 
 
+def _parse_frame_rate(value: Any) -> float:
+    """把 ffprobe 的 r_frame_rate（如 "30000/1001"）解析成 fps 浮点数。"""
+    try:
+        text = str(value or "").strip()
+        if "/" in text:
+            numerator, denominator = text.split("/", 1)
+            denominator_value = float(denominator)
+            if denominator_value == 0:
+                return 0.0
+            return float(numerator) / denominator_value
+        return float(text or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def probe_media(video_path: str | Path) -> dict:
+    """ffprobe 量原片硬数：宽高、帧率、精确时长、有无音轨、画幅比。
+
+    返回 {"width", "height", "fps", "duration", "has_audio", "aspect"}，
+    aspect 为约分后的 "宽:高"（如 "9:16"）。失败返回空 dict，不抛错，
+    不中断后续分析（量不到就退回旧的定性分析）。
+    """
+    try:
+        result = _run_command(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height,r_frame_rate",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            timeout=30,
+        )
+        if result.returncode != 0:
+            logger.warning(
+                f"probe media failed: {video_path}, "
+                f"error={(result.stderr or '')[-300:]}"
+            )
+            return {}
+        data = json.loads(result.stdout or "{}")
+    except Exception as exc:
+        logger.warning(f"probe media failed: {video_path}, error={exc}")
+        return {}
+    streams = data.get("streams") or []
+    video_stream = next(
+        (s for s in streams if s.get("codec_type") == "video"), {}
+    )
+    width = int(video_stream.get("width") or 0)
+    height = int(video_stream.get("height") or 0)
+    fps = _parse_frame_rate(video_stream.get("r_frame_rate"))
+    try:
+        duration = float((data.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    aspect = ""
+    if width > 0 and height > 0:
+        divisor = math.gcd(width, height)
+        aspect = f"{width // divisor}:{height // divisor}"
+    return {
+        "width": width,
+        "height": height,
+        "fps": round(fps, 2) if fps else 0.0,
+        "duration": round(duration, 2),
+        "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+        "aspect": aspect,
+    }
+
+
+def detect_scene_cuts(
+    video_path: str | Path,
+    duration: float = 0.0,
+    threshold: float = 0.4,
+) -> list[float]:
+    """ffmpeg 场景检测量真实切镜点（秒），分镜时间从此不再靠模型编。
+
+    过滤：<0.4s 的切点（多半是首帧）、间隔 <0.5s 的合并（只留第一个）、
+    >= duration-0.3 的切点（片尾）。失败返回 []，调用方退回无切点逻辑。
+    """
+    try:
+        result = _run_command(
+            [
+                "ffmpeg",
+                "-i",
+                str(video_path),
+                "-filter:v",
+                f"select='gt(scene,{threshold})',showinfo",
+                "-an",
+                "-vsync",
+                "vfr",
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=180,
+        )
+        output = result.stderr or ""
+    except Exception as exc:
+        logger.warning(f"detect scene cuts failed: {video_path}, error={exc}")
+        return []
+    cuts: list[float] = []
+    for match in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", output):
+        try:
+            cut = float(match.group(1))
+        except ValueError:
+            continue
+        if cut < 0.4:
+            continue
+        if duration > 0 and cut >= duration - 0.3:
+            continue
+        if cuts and cut - cuts[-1] < 0.5:
+            continue
+        cuts.append(round(cut, 2))
+    return cuts
+
+
+def analyze_audio_beats(video_path: str | Path, workdir: str | Path) -> dict:
+    """量音频节拍：16k 单声道抽音，0.1s 窗口 RMS 能量找峰值。
+
+    纯标准库（wave + array）计算，不引入 numpy 依赖；16k 单声道一分钟
+    约 2MB，免费档内存安全。返回 {"beat_peaks": [秒, ...最多20],
+    "estimated_bpm": 峰间隔中位数推算，60-180 外为 None,
+    "has_voice_or_music": 是否有可闻声音}。无音轨/失败返回空 dict。
+    """
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    wav_path = workdir / "audio_16k.wav"
+    try:
+        result = _run_command(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(video_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-acodec",
+                "pcm_s16le",
+                str(wav_path),
+            ],
+            timeout=120,
+        )
+        if result.returncode != 0 or not wav_path.is_file():
+            return {}
+        with wave.open(str(wav_path), "rb") as wav_file:
+            sample_rate = wav_file.getframerate()
+            frame_count = wav_file.getnframes()
+            raw = wav_file.readframes(frame_count)
+        if sample_rate <= 0 or not raw:
+            return {}
+        samples = array("h")
+        samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        window = max(1, int(sample_rate * 0.1))
+        energies: list[float] = []
+        for start in range(0, len(samples), window):
+            chunk = samples[start : start + window]
+            if not chunk:
+                break
+            energies.append(
+                math.sqrt(sum(int(s) * int(s) for s in chunk) / len(chunk))
+            )
+        if not energies:
+            return {}
+        # int16 满量程 32768：整体 RMS 低于 50 基本等于静音。
+        has_sound = max(energies) > 50
+        peaks: list[tuple[float, float]] = []
+        if has_sound and len(energies) >= 3:
+            mean = statistics.fmean(energies)
+            stdev = statistics.pstdev(energies)
+            threshold = mean + 1.5 * stdev
+            for index in range(len(energies)):
+                energy = energies[index]
+                if energy <= threshold:
+                    continue
+                left = energies[index - 1] if index > 0 else -1.0
+                right = (
+                    energies[index + 1]
+                    if index + 1 < len(energies)
+                    else -1.0
+                )
+                if energy < left or energy < right:
+                    continue
+                timestamp = round(index * 0.1, 2)
+                if peaks and timestamp - peaks[-1][0] < 0.3:
+                    # 峰间隔太近只留能量更强的那个。
+                    if energy > peaks[-1][1]:
+                        peaks[-1] = (timestamp, energy)
+                    continue
+                peaks.append((timestamp, energy))
+        beat_peaks = [timestamp for timestamp, _ in peaks[:20]]
+        estimated_bpm = None
+        if len(beat_peaks) >= 3:
+            intervals = [
+                later - earlier
+                for earlier, later in zip(beat_peaks, beat_peaks[1:])
+                if later > earlier
+            ]
+            if intervals:
+                bpm = 60.0 / statistics.median(intervals)
+                if 60 <= bpm <= 180:
+                    estimated_bpm = round(bpm, 1)
+        return {
+            "beat_peaks": beat_peaks,
+            "estimated_bpm": estimated_bpm,
+            "has_voice_or_music": bool(has_sound),
+        }
+    except Exception as exc:
+        logger.warning(f"analyze audio beats failed: {video_path}, error={exc}")
+        return {}
+    finally:
+        wav_path.unlink(missing_ok=True)
+
+
 def extract_frames(
     video_path: str | Path,
     workdir: str | Path,
     interval: int = FRAME_INTERVAL_SECONDS,
     max_frames: int = MAX_ANALYSIS_FRAMES,
+    cuts: list[float] | None = None,
 ) -> list[dict]:
-    """ffmpeg 每 interval 秒抽一帧，缩到 480p 宽，最多 max_frames 帧。
+    """抽关键帧，缩到 480p 宽，最多 max_frames 帧。
 
-    返回 [{"timestamp": 秒, "path": 帧图片路径}]，按时间排序。
-    抽帧失败抛中文错误。
+    有切镜点 cuts 时按镜抽帧：每镜在切点+0.3s 和镜中点各抽一帧
+    （-ss 精确抽帧），帧数超上限时优先保每镜第一帧；无切点时保持
+    每 interval 秒一帧。返回 [{"timestamp": 秒, "path": 路径,
+    "shot_index": 第几镜（从 0）}]，按时间排序。抽帧失败抛中文错误。
     """
     workdir = Path(workdir)
     frames_dir = workdir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
+    # 清掉旧帧，避免上次分析的残帧混进本次结果。
+    for stale in frames_dir.glob("frame_*.jpg"):
+        stale.unlink(missing_ok=True)
     duration = probe_duration(video_path)
-    # 先按间隔算帧数，再按上限收紧，避免长视频抽出几十帧吃爆内存。
+    valid_cuts = sorted(
+        cut for cut in (cuts or []) if 0 < cut and (duration <= 0 or cut < duration)
+    )
+    if valid_cuts:
+        boundaries = [0.0, *valid_cuts]
+        if duration > 0:
+            boundaries.append(duration)
+        shots = list(zip(boundaries, boundaries[1:]))
+        # 每镜候选帧：切点后 0.3s（避开转场糊帧）+ 镜中点。
+        starts: list[tuple[float, int]] = []
+        middles: list[tuple[float, int]] = []
+        for shot_index, (shot_start, shot_end) in enumerate(shots):
+            shot_length = shot_end - shot_start
+            first_ts = shot_start + min(0.3, shot_length / 3)
+            starts.append((round(first_ts, 2), shot_index))
+            middle_ts = round((shot_start + shot_end) / 2, 2)
+            if middle_ts - first_ts >= 0.2:
+                middles.append((middle_ts, shot_index))
+        if len(starts) > max_frames:
+            # 镜数比帧上限还多：均匀采样镜首帧，保证全片都有覆盖。
+            step = len(starts) / max_frames
+            picked = [starts[int(i * step)] for i in range(max_frames)]
+        else:
+            picked = starts + middles[: max_frames - len(starts)]
+        picked.sort(key=lambda item: item[0])
+        frames = []
+        for index, (timestamp, shot_index) in enumerate(picked, start=1):
+            frame_path = frames_dir / f"frame_{index:02d}.jpg"
+            result = _run_command(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    str(timestamp),
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale={FRAME_WIDTH}:-2",
+                    "-q:v",
+                    "4",
+                    str(frame_path),
+                ],
+                timeout=60,
+            )
+            if result.returncode == 0 and frame_path.is_file():
+                frames.append(
+                    {
+                        "timestamp": timestamp,
+                        "path": str(frame_path),
+                        "shot_index": shot_index,
+                    }
+                )
+        if not frames:
+            raise ViralRemakeError("抽帧失败，视频文件可能已损坏，请换一个视频重试")
+        return frames
+    # 无切点：每 interval 秒一帧。先按间隔算帧数，再按上限收紧，
+    # 避免长视频抽出几十帧吃爆内存。
     count = int(duration // interval) + 1 if duration > 0 else max_frames
     count = max(1, min(count, max_frames))
     result = _run_command(
@@ -315,7 +616,11 @@ def extract_frames(
         match = re.search(r"frame_(\d+)\.jpg$", frame_path.name)
         index = int(match.group(1)) if match else len(frames) + 1
         frames.append(
-            {"timestamp": round((index - 1) * interval, 1), "path": str(frame_path)}
+            {
+                "timestamp": round((index - 1) * interval, 1),
+                "path": str(frame_path),
+                "shot_index": 0,
+            }
         )
     if result.returncode != 0 or not frames:
         logger.warning(
@@ -378,14 +683,28 @@ def _gemini_client_config(app_config=None) -> tuple[str, str]:
 
 _ANALYSIS_SYSTEM_PROMPT = """你是一位短视频爆款拆解专家。只分析这条视频的创作思路和结构，
 不要照搬它的原文案、画面和音乐。输出必须是合法 JSON，不要加 markdown 代码围栏，
-不要输出 JSON 之外的文字。JSON 结构如下：
+不要输出 JSON 之外的文字。
+硬性要求：
+- 禁用空洞形容词（高级感、氛围感、绝美、电影级、流畅、精致、唯美），
+  全部写成可执行的机位、光线、构图坐标和动作描述，视频生成模型才能照着做。
+- 所有左右方位以观看者视角为准。
+- 上文给出的机器量数（画幅、帧率、精确时长、切镜点、BPM/节拍峰值）是实测值，
+  分析必须基于这些硬数，不要改、不要编；没给出的才凭画面估计，并写“约”。
+JSON 结构如下：
 {
+  "shot_type": "画面形态分流，五选一：talking_head_closeup（真人近景口播）/product_demo（产品演示特写）/full_body_motion（全身动作舞蹈）/multi_cut_montage（多镜快切混剪）/other",
   "hook": "前3秒钩子（一句话：它用什么抓住人）",
   "structure": "整体结构（一句话，如：痛点开场→3个对比→反转→号召）",
   "shots": [
     {"start": 0.0, "end": 3.0, "visual": "画面讲了什么（不要复述原字幕）",
      "narration_role": "这段口播起什么作用，如：抛痛点",
-     "on_screen_text": "字幕/花字风格，如：大号黄色关键词"}
+     "on_screen_text": "字幕/花字风格与位置，如：画面下方大号黄色关键词",
+     "shot_size": "景别：特写/近景/中景/全身",
+     "camera": "机位与运动：固定机位/手持轻晃/推近/拉远/跟随，并注明是相机在动还是人物自己前后移动，如：固定机位，人物自己前倾凑近镜头",
+     "subject_position": "人物/产品在画框中的位置百分比，如：头顶约画高5%，双眼约画高28%，脸占画宽约60%，产品在画面右下约画宽70%处；看不准写约数",
+     "lighting": "主光方向与色温感，如：左侧窗光偏冷、头顶暖色筒灯",
+     "anchors": ["2-3个全程不变的小细节，如：黑框眼镜", "左肩细黑肩带", "背景香水陈列架"],
+     "action_timeline": "镜内动作时间轴（镜内相对秒），如：0-1s举瓶到脸侧，1-2s食指指向瓶身，2-3s点头收尾"}
   ],
   "pace": "节奏（一句话：每镜几秒、快慢变化）",
   "subtitle_style": "字幕风格（一句话）",
@@ -418,9 +737,12 @@ _ANALYSIS_SYSTEM_PROMPT = """你是一位短视频爆款拆解专家。只分析
     "steps": ["演示步骤1：展示产品怎么用", "演示步骤2"],
     "duration_seconds": 15,
     "visual_style": "演示段画面风格（一句话：录屏/实拍/特写等）"
-  }
+  },
+  "negative_list": ["复刻这条时要避免的，按本片内容给，如：换脸", "多手指", "瓶身标签乱码", "字幕拼写错", "产品位置漂移"]
 }
-分镜按时间顺序，覆盖整条视频，镜数 4-10 条。钩子段就是视频前 3 秒左右；
+分镜按时间顺序，覆盖整条视频。若上文给出了真实切镜点，分镜数量和每镜
+start/end 必须与切镜点严格对齐（镜数=切点数+1），不要合并、不要拆分、
+不要改秒数；没给切镜点时镜数 4-10 条。钩子段就是视频前 3 秒左右；
 演示段是钩子之后、展示产品怎么用的部分。"""
 
 
@@ -429,8 +751,16 @@ def analyze_with_gemini(
     transcript: str,
     metadata: dict | None = None,
     app_config=None,
+    media: dict | None = None,
+    cuts: list[float] | None = None,
+    audio: dict | None = None,
 ) -> dict:
-    """把关键帧 + 转录文本发给 Gemini 做视觉分析，返回结构化分析 dict。"""
+    """把机器量数 + 关键帧 + 转录文本发给 Gemini 做视觉分析。
+
+    media/cuts/audio 是 probe_media/detect_scene_cuts/analyze_audio_beats
+    的实测结果，写进提示词让模型基于硬数分析、分镜与真实切点对齐。
+    返回结构化分析 dict。
+    """
     api_key, model_name = _gemini_client_config(app_config)
     if not frames:
         raise ViralRemakeError("没有可分析的画面帧，请换一个视频重试")
@@ -442,16 +772,52 @@ def analyze_with_gemini(
         raise ViralRemakeError("视觉分析依赖缺失（google-genai/Pillow），请联系管理员") from exc
 
     meta = metadata or {}
+    media = media or {}
+    audio = audio or {}
+    duration = media.get("duration") or meta.get("duration") or 0
+    hard_numbers = [f"精确时长 {duration:.2f} 秒"]
+    if media.get("width") and media.get("height"):
+        hard_numbers.append(
+            f"分辨率 {media['width']}x{media['height']}"
+            + (f"（画幅 {media['aspect']}）" if media.get("aspect") else "")
+        )
+    if media.get("fps"):
+        hard_numbers.append(f"帧率 {media['fps']} fps")
+    if cuts:
+        boundaries = [0.0, *cuts, round(float(duration), 2)]
+        shot_ranges = "，".join(
+            f"第{index + 1}镜 {start:.2f}-{end:.2f}秒"
+            for index, (start, end) in enumerate(
+                zip(boundaries, boundaries[1:])
+            )
+        )
+        hard_numbers.append(
+            f"真实切镜点（秒）：{cuts}，共 {len(cuts) + 1} 镜：{shot_ranges}。"
+            "分镜必须与之严格对齐，start/end 用这些秒数，不要编"
+        )
+    else:
+        hard_numbers.append("未检出切镜点（可能一镜到底或检测失败），分镜 4-10 条")
+    if audio.get("estimated_bpm"):
+        hard_numbers.append(f"音频节拍约 {audio['estimated_bpm']} BPM")
+    if audio.get("beat_peaks"):
+        hard_numbers.append(f"音频能量峰值秒数：{audio['beat_peaks']}")
+    if audio and not audio.get("has_voice_or_music"):
+        hard_numbers.append("音轨基本静音")
     user_text = (
         f"视频标题：{meta.get('title', '')}\n"
         f"作者：{meta.get('author_name', '')}\n"
-        f"视频总时长约 {meta.get('duration', 0):.0f} 秒\n"
-        f"口播转录（带时间戳，仅供理解结构，不要照搬原文）：\n{transcript or '（无口播或转录为空）'}\n"
-        f"下面是每 {FRAME_INTERVAL_SECONDS} 秒抽的关键帧，按时间顺序：\n"
+        "机器量数（实测，分析基于这些硬数，不要改）：\n- "
+        + "\n- ".join(hard_numbers)
+        + f"\n口播转录（带时间戳，仅供理解结构，不要照搬原文）：\n{transcript or '（无口播或转录为空）'}\n"
+        "下面是按镜抽的关键帧，按时间顺序（标注了秒数和所属镜号）：\n"
     )
     contents: list[Any] = [user_text]
     for frame in frames:
-        contents.append(f"第 {frame['timestamp']} 秒画面：")
+        shot_index = frame.get("shot_index")
+        shot_label = (
+            f"，第 {shot_index + 1} 镜" if isinstance(shot_index, int) else ""
+        )
+        contents.append(f"第 {frame['timestamp']} 秒画面{shot_label}：")
         contents.append(Image.open(frame["path"]))
     contents.append(_ANALYSIS_SYSTEM_PROMPT)
 
@@ -462,7 +828,9 @@ def analyze_with_gemini(
                 contents=contents,
                 config=types.GenerateContentConfig(
                     temperature=0.3,
-                    max_output_tokens=4096,
+                    # 新 schema 每镜字段更多，4096 容易截断 JSON；
+                    # 6144 是保守值，不依赖模型更高的输出上限。
+                    max_output_tokens=6144,
                     response_mime_type="application/json",
                 ),
             )
@@ -485,6 +853,15 @@ def analyze_with_gemini(
             raise ViralRemakeError("Gemini 返回的分析格式无法解析，请重试") from exc
     if not isinstance(analysis, dict) or not analysis.get("shots"):
         raise ViralRemakeError("Gemini 返回的分析缺少分镜信息，请重试")
+    if cuts and len(analysis["shots"]) == len(cuts) + 1:
+        # 镜数对得上时把 start/end 钉回实测切点，防止模型改秒数。
+        boundaries = [0.0, *cuts, round(float(duration), 2)]
+        for shot, start, end in zip(
+            analysis["shots"], boundaries, boundaries[1:]
+        ):
+            if isinstance(shot, dict):
+                shot["start"] = start
+                shot["end"] = end
     return analysis
 
 
@@ -494,9 +871,11 @@ def analyze_reference_video(
     app_config=None,
     workdir: str | Path | None = None,
 ) -> dict:
-    """分析一条本地参考视频：抽帧 + 转录 + Gemini 视觉分析。
+    """分析一条本地参考视频：机器量数 + 按镜抽帧 + 转录 + Gemini 视觉分析。
 
-    返回 {"metadata": ..., "transcript": ..., "analysis": {...}}。
+    返回 {"metadata": ..., "transcript": ..., "analysis": {...},
+    "media": probe_media 硬数, "scene_cuts": 切镜点秒数列表,
+    "audio": 节拍分析}。量数失败时对应字段为空，分析照常进行。
     原视频和关键帧只放在临时目录，分析完即删，不进入生成素材。
     transcript 仅用于分析展示，复刻文案不照搬原文。
     """
@@ -504,14 +883,38 @@ def analyze_reference_video(
     if not video_path.is_file():
         raise ViralRemakeError("参考视频文件不存在，请重新上传")
     tmp = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="viral_remake_"))
+    tmp.mkdir(parents=True, exist_ok=True)
     try:
-        duration = probe_duration(video_path)
+        media = probe_media(video_path)
+        duration = media.get("duration") or probe_duration(video_path)
         meta = dict(metadata or {})
-        meta.setdefault("duration", duration)
-        frames = extract_frames(video_path, tmp)
+        meta["duration"] = duration
+        for key in ("width", "height", "fps"):
+            if media.get(key):
+                meta[key] = media[key]
+        scene_cuts = detect_scene_cuts(video_path, duration)
+        audio = analyze_audio_beats(video_path, tmp) if media.get(
+            "has_audio", True
+        ) else {}
+        frames = extract_frames(video_path, tmp, cuts=scene_cuts)
         transcript = transcribe_audio(video_path, tmp)
-        analysis = analyze_with_gemini(frames, transcript, meta, app_config=app_config)
-        return {"metadata": meta, "transcript": transcript, "analysis": analysis}
+        analysis = analyze_with_gemini(
+            frames,
+            transcript,
+            meta,
+            app_config=app_config,
+            media=media,
+            cuts=scene_cuts,
+            audio=audio,
+        )
+        return {
+            "metadata": meta,
+            "transcript": transcript,
+            "analysis": analysis,
+            "media": media,
+            "scene_cuts": scene_cuts,
+            "audio": audio,
+        }
     finally:
         # 只删本次分析建的临时目录；调用方传入的 workdir 且非临时目录时不删。
         if workdir is None:
@@ -662,6 +1065,338 @@ def build_remake_script(
     if not (script or "").strip():
         raise ViralRemakeError("复刻文案生成失败，请检查 Gemini 配置后重试")
     return script.strip()
+
+
+# ---------------------------------------------------------------------------
+# 复刻提示词包：本地拼装分段生成提示词，不调 LLM、不占生成额度
+# ---------------------------------------------------------------------------
+
+_SHOT_TYPE_LABELS = {
+    "talking_head_closeup": "真人近景口播",
+    "product_demo": "产品演示特写",
+    "full_body_motion": "全身动作",
+    "multi_cut_montage": "多镜快切混剪",
+    "other": "其他",
+}
+
+_SHOT_TYPE_GUIDANCE = {
+    "talking_head_closeup": (
+        "脸占画宽一半以上、直视镜头开口说话；台词逐句说清，嘴形与声音对齐，"
+        "停顿处闭嘴；产品举到脸侧时不挡脸，瓶身标签正对镜头。"
+    ),
+    "product_demo": (
+        "产品始终在画面主体位置、标签正对镜头不反光遮挡；手部动作放慢做完整"
+        "（拿起、转动、喷洒、放下），手指数量正常，不与瓶身穿模。"
+    ),
+    "full_body_motion": (
+        "全身入画，头顶和脚底都不裁切；动作写强动词和重心移动，实时 1 倍速"
+        "无慢放，卡点动作落在节拍峰值秒数上。"
+    ),
+    "multi_cut_montage": (
+        "按标注的切点秒数硬切，不加转场特效；每镜构图和主体位置与标注坐标"
+        "一致，切镜前后人物/产品不瞬移。"
+    ),
+    "other": "按每镜标注的景别、机位和坐标执行，动作时间轴逐秒对齐。",
+}
+
+_GENERIC_NEGATIVES = [
+    "换脸或五官比例漂移",
+    "多手指或手部穿模",
+    "瓶身标签乱码或品牌名拼写错",
+    "字幕拼写错",
+    "数字变焦",
+    "慢动作",
+    "水印/贴纸/Logo",
+]
+
+_IDENTITY_FIELD_LABELS = [
+    ("name", "角色"),
+    ("role", "定位"),
+    ("appearance", "外貌"),
+    ("age_range", "年龄段"),
+    ("gender_vibe", "气质"),
+    ("hair", "发型"),
+    ("hairstyle", "发型"),
+    ("glasses", "眼镜"),
+    ("wardrobe", "穿着"),
+    ("outfit", "穿着"),
+    ("temperament", "气质"),
+    ("skin_texture", "肤质"),
+    ("new_face", "五官"),
+    ("scene", "场景"),
+    ("setting", "场景"),
+    ("lighting", "光线"),
+    ("camera", "机位"),
+    ("positioning", "人设口径"),
+]
+
+
+def _identity_block(persona_card: dict | None, analysis: dict) -> str:
+    """拼身份锁定块：有角色卡用角色卡，没有用分析锚点占位。
+
+    这段文字在提示词包每段逐字复用，跨段不改一个字，防止换脸漂移。
+    """
+    lines = []
+    if persona_card:
+        seen_labels = set()
+        for key, label in _IDENTITY_FIELD_LABELS:
+            value = persona_card.get(key)
+            if isinstance(value, str) and value.strip() and label not in seen_labels:
+                lines.append(f"- {label}：{value.strip()}")
+                seen_labels.add(label)
+    if not lines:
+        anchors: list[str] = []
+        for shot in analysis.get("shots") or []:
+            for anchor in shot.get("anchors") or []:
+                anchor = str(anchor).strip()
+                if anchor and anchor not in anchors:
+                    anchors.append(anchor)
+        lines.append("- 出镜人物：【替换成你自己的形象描述/定妆照，不要用原片人脸】")
+        if anchors:
+            lines.append(
+                "- 恒定锚点（原片拆出的不变细节，换成你的对应细节）："
+                + "、".join(anchors[:3])
+            )
+        lines.append("- 场景/穿着/机位：【按你的拍摄环境填写，全程不变】")
+    return "\n".join(lines)
+
+
+def _allocate_script(script: str, segment_durations: list[float]) -> list[str]:
+    """把口播文案按段时长比例分配到每段；无文案返回空串列表。"""
+    text = (script or "").strip()
+    if not text or not segment_durations:
+        return [""] * len(segment_durations)
+    sentences = [
+        part.strip()
+        for part in re.split(r"(?<=[。！？!?\.])\s+|\n+", text)
+        if part.strip()
+    ] or [text]
+    total_duration = sum(segment_durations) or 1.0
+    total_chars = sum(len(sentence) for sentence in sentences) or 1
+    allocated: list[str] = []
+    index = 0
+    consumed_chars = 0
+    for position, duration in enumerate(segment_durations):
+        if position == len(segment_durations) - 1:
+            allocated.append(" ".join(sentences[index:]))
+            break
+        target_chars = total_chars * duration / total_duration
+        picked = []
+        picked_chars = 0
+        while index < len(sentences) and (
+            not picked or picked_chars < target_chars
+        ):
+            picked.append(sentences[index])
+            picked_chars += len(sentences[index])
+            index += 1
+        consumed_chars += picked_chars
+        allocated.append(" ".join(picked))
+    return allocated
+
+
+def build_replica_prompt_pack(
+    analysis: dict,
+    media: dict | None = None,
+    audio: dict | None = None,
+    product_name: str = "",
+    script: str = "",
+    persona_card: dict | None = None,
+) -> str:
+    """本地拼装「复刻提示词包」markdown，贴进视频生成工具按段生成。
+
+    纯本地拼装，不调 LLM：头部硬数 + 首帧卫生检查 + 身份锁定块 +
+    每段 ≤10 秒（在镜边界切）的分段提示词 + 生成后检查清单。
+    只复刻结构与镜头语言，不抄原片人脸、音乐和原文案。
+    """
+    analysis = analysis or {}
+    media = media or {}
+    audio = audio or {}
+    shots = [shot for shot in (analysis.get("shots") or []) if isinstance(shot, dict)]
+    shot_type = str(analysis.get("shot_type") or "other")
+    if shot_type not in _SHOT_TYPE_LABELS:
+        shot_type = "other"
+    identity = _identity_block(persona_card, analysis)
+
+    # ---- 分段：按镜累积，每段 ≤10 秒，只在镜边界切 ----
+    normalized = []
+    for shot in shots:
+        try:
+            start = float(shot.get("start") or 0)
+        except (TypeError, ValueError):
+            start = 0.0
+        try:
+            end = float(shot.get("end") or 0)
+        except (TypeError, ValueError):
+            end = 0.0
+        if end <= start:
+            end = start + 3.0
+        normalized.append((start, end, shot))
+    segments: list[list[tuple[float, float, dict]]] = []
+    current: list[tuple[float, float, dict]] = []
+    current_duration = 0.0
+    for item in normalized:
+        shot_duration = item[1] - item[0]
+        if shot_duration > 10:
+            if current:
+                segments.append(current)
+                current, current_duration = [], 0.0
+            segments.append([item])
+        elif current and current_duration + shot_duration > 10:
+            segments.append(current)
+            current, current_duration = [item], shot_duration
+        else:
+            current.append(item)
+            current_duration += shot_duration
+    if current:
+        segments.append(current)
+    segment_durations = [
+        sum(end - start for start, end, _ in segment) for segment in segments
+    ]
+    segment_scripts = _allocate_script(script, segment_durations)
+
+    negatives: list[str] = []
+    for item in list(analysis.get("negative_list") or []) + _GENERIC_NEGATIVES:
+        item = str(item).strip()
+        # 精确重复和包含关系（如“瓶身标签乱码”⊂“瓶身标签乱码或…”）都去重。
+        if item and not any(
+            item in existing or existing in item for existing in negatives
+        ):
+            negatives.append(item)
+    negative_text = "、".join(negatives)
+
+    bpm = audio.get("estimated_bpm")
+    if bpm:
+        sound_layer = (
+            f"同 BPM（约 {bpm}）纯节拍 + 环境底噪，卡点落在节拍上；"
+            "不要写原曲名、不要复刻原曲旋律"
+        )
+    elif audio.get("has_voice_or_music"):
+        sound_layer = "环境底噪 + 与原片同风格的纯节拍（不写原曲名）"
+    else:
+        sound_layer = "只写环境底噪，明确无配乐（安静片也要写清声音层）"
+
+    # ---- 头部 ----
+    hard_numbers = []
+    if media.get("width") and media.get("height"):
+        hard_numbers.append(
+            f"画幅 {media['width']}x{media['height']}"
+            + (f"（{media['aspect']}）" if media.get("aspect") else "")
+        )
+    if media.get("duration"):
+        hard_numbers.append(f"原片时长 {media['duration']:.2f} 秒")
+    if media.get("fps"):
+        hard_numbers.append(f"原片帧率 {media['fps']} fps（生成按工具原生帧率即可）")
+    if shots:
+        cuts = [f"{start:.2f}" for start, _, _ in normalized[1:]]
+        hard_numbers.append(
+            f"共 {len(shots)} 镜" + (f"，切点秒数：{', '.join(cuts)}" if cuts else "（一镜到底）")
+        )
+    if bpm:
+        hard_numbers.append(f"音频节拍约 {bpm} BPM")
+    if audio.get("beat_peaks"):
+        hard_numbers.append(f"节拍峰值秒数：{audio['beat_peaks']}")
+
+    lines = [
+        "# 复刻提示词包",
+        "",
+        f"- 画面形态：{_SHOT_TYPE_LABELS[shot_type]}（{shot_type}）",
+    ]
+    if product_name.strip():
+        lines.append(f"- 产品：{product_name.strip()}")
+    if analysis.get("hook"):
+        lines.append(f"- 钩子写法（复刻思路，不抄原话）：{analysis['hook']}")
+    if analysis.get("structure"):
+        lines.append(f"- 整体结构：{analysis['structure']}")
+    if hard_numbers:
+        lines.append("- 原片硬数（机器实测）：" + "；".join(hard_numbers))
+    lines += [
+        f"- 本形态生成要点：{_SHOT_TYPE_GUIDANCE[shot_type]}",
+        "",
+        "## 首帧卫生检查（生成前逐项确认）",
+        "",
+        "- [ ] 首帧无平台水印、无贴纸、无烧录字幕",
+        "- [ ] 首帧睁眼、不糊、不是转场中间帧",
+        "- [ ] 参考图文件名纯英文数字下划线（如 first_frame_clean.png）",
+        "- [ ] 上传顺序：图在前、文在后",
+        "- [ ] 用自己的定妆照/产品图做首帧，不用原片人脸",
+        "",
+        "## 身份锁定块（每段逐字复用，一个字都不要改）",
+        "",
+        identity,
+        "",
+    ]
+
+    # ---- 分段 ----
+    if not segments:
+        lines += [
+            "## 分段提示词",
+            "",
+            "（分析里没有分镜数据，请先重新分析爆款再生成提示词包。）",
+            "",
+        ]
+    for segment_index, segment in enumerate(segments, start=1):
+        duration = segment_durations[segment_index - 1]
+        oversize = duration > 10
+        lines += [
+            f"## 第 {segment_index} 段（{duration:.1f} 秒"
+            + ("，单镜超 10 秒：生成前先在动作停顿处拆成两段，"
+               "第二段用第一段末帧接续" if oversize else "")
+            + "）",
+            "",
+            "身份锁定块（逐字复用）：",
+            identity,
+            "",
+            f"生成一条 {duration:.1f} 秒、竖屏的写实视频。所有左右方位以观看者视角为准。"
+            f"{_SHOT_TYPE_GUIDANCE[shot_type]}",
+            "",
+        ]
+        offset = 0.0
+        for start, end, shot in segment:
+            shot_duration = end - start
+            lines.append(
+                f"### 镜（段内 {offset:.1f}-{offset + shot_duration:.1f} 秒，"
+                f"对应原片 {start:.1f}-{end:.1f} 秒）"
+            )
+            for label, key in [
+                ("画面", "visual"),
+                ("景别", "shot_size"),
+                ("机位", "camera"),
+                ("构图坐标", "subject_position"),
+                ("光线", "lighting"),
+                ("动作时间轴（镜内相对秒）", "action_timeline"),
+                ("字幕/花字", "on_screen_text"),
+            ]:
+                value = str(shot.get(key) or "").strip()
+                if value:
+                    lines.append(f"- {label}：{value}")
+            anchors = [str(a).strip() for a in (shot.get("anchors") or []) if str(a).strip()]
+            if anchors:
+                lines.append("- 恒定锚点（全程不变）：" + "、".join(anchors))
+            lines.append("")
+            offset += shot_duration
+        segment_script = segment_scripts[segment_index - 1]
+        lines += [
+            "- 对应口播："
+            + (segment_script if segment_script else "【填本段台词，或注明无口播】"),
+            f"- 声音层：{sound_layer}",
+            f"- 负面清单（禁止出现）：{negative_text}",
+            "",
+        ]
+
+    lines += [
+        "## 生成后检查清单",
+        "",
+        "- [ ] 逐帧查瓶身标签字和字幕拼写，品牌名逐个核对",
+        "- [ ] 嘴形与声音对齐，停顿处闭嘴",
+        "- [ ] 各段光线、服装、背景统一，人物不换脸",
+        "- [ ] 与原片同秒数抽帧对比，只改跑偏的那一维（构图/机位/锚点/动作/光线/卡点），不要推倒重来",
+        "",
+        "## 合规提醒",
+        "",
+        "只复刻结构、节奏和镜头语言；不抄原片人脸、声音、音乐和原文案，"
+        "产品与台词全部换成自己的。",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
