@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import html
+import io
 import json
 import math
 import mimetypes
@@ -10064,6 +10066,58 @@ def _render_generation_controls(
     return start_button
 
 
+class _PersonaPortraitUpload(io.BytesIO):
+    """把内置定妆照包装成上传文件样子，走同一套素材校验保存。"""
+
+    def __init__(self, data: bytes, name: str):
+        super().__init__(data)
+        self.name = name
+
+
+def _load_mingzi_persona():
+    """读取内置 Mingzi 预设角色（角色卡 + 定妆照）。
+
+    定妆照在仓库里以 portrait.jpg.b64 文本保存（推送通道只接受文本文件），
+    运行时解码落盘为 portrait.jpg；本地已有 portrait.jpg 时直接用。
+    返回 (角色卡 dict, 定妆照路径或 None)；读不到时返回 ({}, None)，不报错。
+    """
+    persona_dir = Path(root_dir) / "resource" / "persona" / "mingzi"
+    card = {}
+    try:
+        card = json.loads(
+            (persona_dir / "character_card.json").read_text(encoding="utf-8")
+        )
+        if not isinstance(card, dict):
+            card = {}
+    except Exception:
+        card = {}
+    portrait_path = persona_dir / "portrait.jpg"
+    try:
+        if not portrait_path.is_file():
+            encoded = (persona_dir / "portrait.jpg.b64").read_text(
+                encoding="utf-8"
+            )
+            portrait_path.write_bytes(base64.b64decode(encoded))
+    except Exception as exc:
+        logger.warning(f"mingzi persona portrait unavailable: {exc}")
+        return card, None
+    return card, str(portrait_path)
+
+
+def _mingzi_persona_prompt(card):
+    """把 Mingzi 角色卡定位口径拼成复刻文案的附加要求。"""
+    positioning = (card or {}).get("positioning") or ""
+    return (
+        "出镜角色是 Mingzi（Mingzi Fragrance 本人形象：亚洲男士、黑框眼镜、"
+        "黑衬衫、木质香水陈列室背景）。定位口径必须谦虚："
+        + positioning
+        + " 文案用英文口播，结论先行（前2秒先给个人结论），"
+        "全程个人感受口吻（I personally like / on my skin / for me），"
+        "不用专家腔、不用最高级夸张词、不承诺功效；"
+        "结尾留一个评论问题邀请观众分享看法。"
+    )
+
+
 def _render_viral_remake_section(params):
     """爆款视频复刻：贴 TikTok 链接分析思路，换自己的产品重新生成。
 
@@ -10353,11 +10407,36 @@ def _render_viral_remake_section(params):
             )
             st.success("已替换，下方复刻文案就是这条，可直接修改或生成视频")
 
-    # ---- 角色卡：从爆款截图提人物特征，换一张新脸 ----
-    st.write("角色卡：照爆款造一个像普通人的新角色")
+    # ---- 预设角色：Mingzi 本人形象，默认选中，不用再上传 ----
+    mingzi_card, mingzi_portrait = _load_mingzi_persona()
+    st.write("出镜角色")
+    persona_preset = st.selectbox(
+        "预设角色（默认用我的形象，复刻文案和开口画面自动带入）",
+        options=["Mingzi（我的形象）", "不使用预设角色"],
+        index=0,
+        key="viral_persona_preset",
+    )
+    use_mingzi = persona_preset.startswith("Mingzi") and bool(mingzi_card)
+    if use_mingzi:
+        if mingzi_portrait:
+            st.image(mingzi_portrait, width=180, caption="Mingzi 定妆照（内置）")
+        st.caption(
+            "已自动带入 Mingzi 角色卡和定妆照：英文口播、结论先行、"
+            "个人感受、谦虚定位（香水爱好者分享，不称专家）。"
+            "想换角色时，下方生成角色卡或上传定妆照即可覆盖。"
+        )
+        with st.expander("Mingzi 角色卡 JSON"):
+            st.code(
+                json.dumps(mingzi_card, ensure_ascii=False, indent=2),
+                language="json",
+            )
+
+    # ---- 角色卡：从爆款截图提人物特征，换一张新脸（可选覆盖） ----
+    st.write("角色卡：照爆款造一个像普通人的新角色（可选）")
     st.caption(
         "从参考视频前几帧提人物特征（年龄、穿着、场景、机位、光线），"
         "五官换成一个新的人；角色图不由程序生成，用你上传的定妆照。"
+        "生成或上传后会覆盖上面的 Mingzi 预设。"
     )
     if st.button("生成角色卡", key="viral_character_btn", use_container_width=True):
         tiktok_url = (
@@ -10447,7 +10526,7 @@ def _render_viral_remake_section(params):
             key="viral_character_pick",
         )
     st.file_uploader(
-        "上传该角色的定妆照（开口画面就用这张）",
+        "上传该角色的定妆照（可选；不传就用 Mingzi 内置定妆照）",
         type=["jpg", "jpeg", "png", "bmp"],
         accept_multiple_files=False,
         key="viral_character_photo",
@@ -10487,15 +10566,27 @@ def _render_viral_remake_section(params):
             ).strip()
             with st.spinner("正在按爆款结构写复刻文案…"):
                 try:
+                    user_extra = (
+                        st.session_state.get("viral_remake_extra_prompt", "")
+                        or ""
+                    ).strip()
+                    # 默认带 Mingzi 定位口径；已生成自己的角色卡时以那张为准。
+                    if use_mingzi and not st.session_state.get(
+                        "viral_character_card"
+                    ):
+                        persona_prompt = _mingzi_persona_prompt(mingzi_card)
+                        user_extra = (
+                            f"{persona_prompt}\n{user_extra}"
+                            if user_extra
+                            else persona_prompt
+                        )
                     script = viral_remake.build_remake_script(
                         analysis=result.get("analysis") or {},
                         product_name=product_name,
                         selling_points=st.session_state.get(
                             "viral_remake_selling_points", ""
                         ),
-                        extra_prompt=st.session_state.get(
-                            "viral_remake_extra_prompt", ""
-                        ),
+                        extra_prompt=user_extra,
                     )
                     st.session_state["viral_remake_script"] = script
                     st.success("复刻文案已生成，可在下方直接修改")
@@ -10528,6 +10619,15 @@ def _render_viral_remake_section(params):
         ).strip()
         product_files = st.session_state.get("viral_remake_product_files") or []
         portrait_file = st.session_state.get("viral_character_photo")
+        if portrait_file is None and use_mingzi and mingzi_portrait:
+            # 没上传定妆照时用内置 Mingzi 定妆照作开口画面。
+            try:
+                portrait_file = _PersonaPortraitUpload(
+                    Path(mingzi_portrait).read_bytes(), "mingzi-portrait.jpg"
+                )
+            except OSError as exc:
+                logger.warning(f"mingzi portrait read failed: {exc}")
+                portrait_file = None
         # 有角色定妆照时把它放在第一个画面素材：开口画面就是这张脸。
         material_files = (
             ([portrait_file] if portrait_file is not None else [])
