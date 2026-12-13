@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import importlib
 import html
 import io
 import json
@@ -83,6 +84,36 @@ from app.utils.logging_utils import (
 )
 from app.utils import utils
 from app.utils.request_logging import trace_http_call
+
+
+def _apply_streamlit_secrets_overrides():
+    """启动时用 Streamlit Secrets 覆盖内存配置。
+
+    Secrets 存在 Streamlit 平台（应用设置里填），重启/更新代码都不丢；
+    而设置页填的 Key 存在服务器本地 config.toml，免费云重启重新克隆
+    时会被清掉。本地运行时没有 secrets 文件，访问 st.secrets 会抛
+    StreamlitSecretNotFoundError，吞掉即可、无副作用。只改内存
+    config.app，不写文件、不调用 save_config。
+    """
+    try:
+        secrets = dict(st.secrets)
+    except Exception:
+        return
+    from app.config.secrets_override import apply_secrets_overrides
+
+    applied = apply_secrets_overrides(config.app, secrets)
+    if applied:
+        # 只记键名，绝不记值（里面有 API Key）。
+        logger.info(f"Streamlit Secrets 覆盖配置: {', '.join(applied)}")
+
+
+_apply_streamlit_secrets_overrides()
+
+# Streamlit 热更新只重跑 Main.py，进程里缓存的旧 viral_remake 模块不会
+# 跟着换新，新增函数（如 build_replica_prompt_pack）会 AttributeError。
+# 缺失就重载一次，之后调用处拿到的就是新代码。
+if not hasattr(viral_remake, "build_replica_prompt_pack"):
+    viral_remake = importlib.reload(viral_remake)
 
 st.set_page_config(
     page_title="BBA",
