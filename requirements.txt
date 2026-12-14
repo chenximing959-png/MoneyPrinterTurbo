@@ -33,3 +33,6 @@ audioop-lts==0.2.2; python_version >= "3.13"
 litellm==1.103.1
 # Arabic-script subtitle shaping (HarfBuzz + FreeType wheels, no system libraries)
 khatt[video]==0.4.0
+
+# 商品图套图本地抠图/排版（moviepy 也依赖它，显式声明防上游变更）
+Pillow>=10.0

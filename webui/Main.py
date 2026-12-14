@@ -59,6 +59,7 @@ from app.services import (
     material,
     metaso_minimax,
     muapi,
+    product_images,
     infistar_video,
     hiapi_video,
     jalapeno_video,
@@ -10864,6 +10865,150 @@ def _render_viral_remake_section(params):
                     st.markdown(f"{index}. {hook}")
 
 
+def _render_product_images_section():
+    """商品图套图：上传产品图，本地模板生成一整套电商图。
+
+    产品抠图原样合成不重画，卖点用户确认不编造，文字本地渲染
+    拼写零错误；AI 挖卖点只填文本框，用户改完再出图。
+    """
+    import zipfile
+
+    st.subheader("🛍️ 商品图套图")
+    st.caption(
+        "上传一张产品图（白/浅底效果最好），生成主图、卖点图、场景图、"
+        "细节图一整套。产品原样抠图合成不重画，文字本地排版，免费生成。"
+    )
+    uploaded = st.file_uploader(
+        "产品图",
+        type=["jpg", "jpeg", "png", "webp"],
+        key="product_images_upload",
+    )
+    if uploaded is not None:
+        st.image(uploaded, caption="产品原图", width=320)
+    name_col, headline_col = st.columns(2)
+    with name_col:
+        product_name = st.text_input(
+            "产品名称（英文）",
+            value=st.session_state.get(
+                "product_images_name", "4-Tier Perfume Stand with Drawer"
+            ),
+            key="product_images_name_input",
+        )
+    with headline_col:
+        headline = st.text_input(
+            "主标题（英文）",
+            value=st.session_state.get(
+                "product_images_headline", "Every Bottle, On Display"
+            ),
+            key="product_images_headline_input",
+        )
+    if "product_images_points" not in st.session_state:
+        st.session_state["product_images_points"] = (
+            "Stepped tiers — see every bottle\n"
+            "One tidy vanity corner\n"
+            "Drawer for watches & jewelry"
+        )
+    points_text = st.text_area(
+        "卖点（每行一条，英文；生成前请核对，不要写没确认的材质/尺寸）",
+        key="product_images_points",
+        height=110,
+    )
+    action_col, type_col, size_col = st.columns(3)
+    with action_col:
+        if st.button("AI 挖卖点", key="product_images_ai_points"):
+            if uploaded is None:
+                st.error("先上传产品图，再挖卖点")
+            else:
+                try:
+                    with st.spinner("AI 看图挖卖点中…"):
+                        points = product_images.suggest_selling_points(
+                            uploaded.getvalue(),
+                            product_name=product_name,
+                            app_config=config.snapshot_config_with_pending(config.app),
+                        )
+                    st.session_state["product_images_points"] = "\n".join(points)
+                    st.rerun()
+                except product_images.ProductImageError as exc:
+                    st.error(str(exc))
+    with type_col:
+        selected_labels = st.multiselect(
+            "图片类型",
+            options=list(product_images.TYPE_LABELS.values()),
+            default=list(product_images.TYPE_LABELS.values()),
+            key="product_images_types",
+        )
+    with size_col:
+        size_label = st.selectbox(
+            "尺寸",
+            options=list(product_images.SIZE_OPTIONS.keys()),
+            key="product_images_size",
+        )
+    if st.button("生成套图", type="primary", key="product_images_generate"):
+        if uploaded is None:
+            st.error("先上传产品图")
+        elif not selected_labels:
+            st.error("至少选择一种图片类型")
+        else:
+            label_to_type = {
+                label: kind for kind, label in product_images.TYPE_LABELS.items()
+            }
+            try:
+                with st.spinner("生成套图中…"):
+                    images = product_images.render_set(
+                        uploaded.getvalue(),
+                        product_name=product_name,
+                        headline=headline,
+                        selling_points=[
+                            line.strip()
+                            for line in points_text.splitlines()
+                            if line.strip()
+                        ],
+                        types=[label_to_type[label] for label in selected_labels],
+                        size=product_images.SIZE_OPTIONS[size_label],
+                    )
+                rendered = {}
+                for kind, image in images.items():
+                    buffer = io.BytesIO()
+                    image.save(buffer, format="JPEG", quality=92)
+                    rendered[kind] = buffer.getvalue()
+                st.session_state["product_images_result"] = rendered
+            except product_images.ProductImageError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                logger.exception(f"product images render failed: {exc}")
+                st.error(f"生成失败：{exc}")
+    rendered = st.session_state.get("product_images_result") or {}
+    if rendered:
+        file_names = {
+            "main": "01-main.jpg",
+            "selling_points": "02-selling-points.jpg",
+            "scene": "03-scene.jpg",
+            "detail": "04-detail.jpg",
+        }
+        columns = st.columns(min(len(rendered), 4))
+        for column, (kind, data) in zip(columns, rendered.items()):
+            with column:
+                st.image(data, caption=product_images.TYPE_LABELS[kind])
+                st.download_button(
+                    f"下载{product_images.TYPE_LABELS[kind]}",
+                    data=data,
+                    file_name=file_names[kind],
+                    mime="image/jpeg",
+                    key=f"product_images_download_{kind}",
+                )
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for kind, data in rendered.items():
+                archive.writestr(file_names[kind], data)
+        st.download_button(
+            "打包下载全部（zip）",
+            data=zip_buffer.getvalue(),
+            file_name="product-images.zip",
+            mime="application/zip",
+            key="product_images_download_zip",
+        )
+
+
 def _render_application():
     """按固定顺序渲染顶部栏、弹窗、生成表单和任务结果。"""
     _render_top_bar()
@@ -10911,6 +11056,8 @@ def _render_application():
     )
 
     _render_viral_remake_section(params)
+
+    _render_product_images_section()
 
     # 生成分支在启动后台线程前已经请求过保存。普通控件交互继续请求非阻塞保存；
     # 如果后台任务正在使用配置，配置层会在任务结束时自动应用并落盘最新值。
