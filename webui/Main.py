@@ -10902,6 +10902,11 @@ def _render_product_images_section():
             ),
             key="product_images_headline_input",
         )
+    # AI 挖卖点的结果先存 pending，下一轮渲染在 widget 实例化前写入，
+    # 否则 Streamlit 会抛 WidgetAlreadyInstantiatedError。
+    pending_points = st.session_state.pop("product_images_points_pending", None)
+    if pending_points is not None:
+        st.session_state["product_images_points"] = pending_points
     if "product_images_points" not in st.session_state:
         st.session_state["product_images_points"] = (
             "Stepped tiers — see every bottle\n"
@@ -10926,7 +10931,7 @@ def _render_product_images_section():
                             product_name=product_name,
                             app_config=config.snapshot_config_with_pending(config.app),
                         )
-                    st.session_state["product_images_points"] = "\n".join(points)
+                    st.session_state["product_images_points_pending"] = "\n".join(points)
                     st.rerun()
                 except product_images.ProductImageError as exc:
                     st.error(str(exc))
