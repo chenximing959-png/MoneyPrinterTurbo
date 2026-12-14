@@ -220,12 +220,25 @@ def _is_light(pixel, threshold=238):
 
 
 def _is_background(pixel):
-    """浅色低饱和像素算背景：白底+原图灰色投影一起抠掉。
+    """近纯白低饱和才算背景。
 
-    只从边缘 flood fill 时用，产品内部白色区域不连通边缘不会被误删；
-    低饱和条件保护浅金色瓶身等有色浅部。
+    阈值必须收紧：白色瓶盖/白色标签通常在 190-245 灰阶，旧阈值
+    min>=198 会把与背景相邻的白盖当背景一起 flood 掉（用户实测
+    后排高瓶白盖消失、右侧白盖糊掉）。白底照片背景一般 >=250，
+    min>=246 能干净分开。原图灰色投影走 _is_shadow_candidate
+    连通域单独处理，不在这里一刀切。
     """
-    return min(pixel) >= 198 and max(pixel) - min(pixel) <= 20
+    return min(pixel) >= 246 and max(pixel) - min(pixel) <= 12
+
+
+def _is_shadow_candidate(pixel):
+    """浅灰低饱和：可能是原图投影，也可能是白色瓶盖/标签。
+
+    两者像素值重叠，不能按值删，只能按连通域形状区分（见
+    cutout_product）：投影贴图底边/大面积铺开，瓶盖是被产品
+    包围的小块，不贴图边。
+    """
+    return min(pixel) >= 175 and max(pixel) - min(pixel) <= 22
 
 
 def cutout_product(image: Image.Image) -> tuple[Image.Image, bool]:
@@ -255,7 +268,8 @@ def cutout_product(image: Image.Image) -> tuple[Image.Image, bool]:
     if light_ratio < 0.55:
         return img.convert("RGBA"), False
 
-    visited = bytearray(w * h)
+    # 第一遍：从四边 flood 近纯白背景。
+    transparent = bytearray(w * h)
     queue = deque()
     for x in range(w):
         queue.append((x, 0))
@@ -267,11 +281,9 @@ def cutout_product(image: Image.Image) -> tuple[Image.Image, bool]:
     while queue:
         x, y = queue.popleft()
         idx = y * w + x
-        if visited[idx]:
+        if transparent[idx] or not _is_background(pixels[x, y]):
             continue
-        visited[idx] = 1
-        if not _is_background(pixels[x, y]):
-            continue
+        transparent[idx] = 1
         removed += 1
         if x > 0:
             queue.append((x - 1, y))
@@ -284,16 +296,101 @@ def cutout_product(image: Image.Image) -> tuple[Image.Image, bool]:
     if removed < w * h * 0.08:
         return img.convert("RGBA"), False
 
+    # 第二遍：浅灰候选连通域区分原图投影 vs 白色物体。
+    # 投影贴图底边（或下半部贴侧边）且铺得开；白瓶盖/白标签是
+    # 不贴图边的小块，保留。只处理与已抠背景相邻的候选域，
+    # 产品内部浅色区域不相邻背景，天然保留（填洞效果）。
+    seen = bytearray(w * h)
+    for start_y in range(h):
+        for start_x in range(w):
+            start = start_y * w + start_x
+            if (
+                seen[start]
+                or transparent[start]
+                or not _is_shadow_candidate(pixels[start_x, start_y])
+            ):
+                continue
+            component = []
+            touches_background = False
+            touches_bottom = False
+            touches_side_low = False
+            min_x = max_x = start_x
+            min_y = max_y = start_y
+            stack = [(start_x, start_y)]
+            seen[start] = 1
+            while stack:
+                x, y = stack.pop()
+                component.append(y * w + x)
+                min_x = min(min_x, x)
+                max_x = max(max_x, x)
+                min_y = min(min_y, y)
+                max_y = max(max_y, y)
+                if y == h - 1:
+                    touches_bottom = True
+                if (x == 0 or x == w - 1) and y > h * 0.55:
+                    touches_side_low = True
+                for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                    if not (0 <= nx < w and 0 <= ny < h):
+                        continue
+                    nidx = ny * w + nx
+                    if transparent[nidx]:
+                        touches_background = True
+                    elif not seen[nidx] and _is_shadow_candidate(pixels[nx, ny]):
+                        seen[nidx] = 1
+                        stack.append((nx, ny))
+            area_ratio = len(component) / (w * h)
+            is_shadow = touches_background and (
+                touches_bottom
+                or touches_side_low
+                # 底部四分之一与背景相邻的浅灰块是投影/缝隙透白，
+                # 白盖白标签都在上部，不受影响
+                or min_y > h * 0.75
+                or area_ratio > 0.02
+                # 宽而扁、位于下半部的浅灰带也是地面投影
+                or (
+                    max_y > h * 0.72
+                    and (max_x - min_x) > (max_y - min_y) * 3
+                    and area_ratio > 0.003
+                )
+            )
+            if is_shadow:
+                for idx in component:
+                    transparent[idx] = 1
+
+    # 去白边：与透明区相邻的极浅像素是背景抗锯齿残留，逐层剥掉。
+    # 只剥 min>=228 的边缘层，白盖主体（190-240 且有厚度）保留，
+    # 最多损失顶部 1-2px 高光，不会再整盖消失。
+    for _ in range(4):
+        peel = []
+        for y in range(h):
+            for x in range(w):
+                idx = y * w + x
+                if transparent[idx]:
+                    continue
+                pixel = pixels[x, y]
+                if min(pixel) < 228 or max(pixel) - min(pixel) > 22:
+                    continue
+                if (
+                    (x > 0 and transparent[idx - 1])
+                    or (x < w - 1 and transparent[idx + 1])
+                    or (y > 0 and transparent[idx - w])
+                    or (y < h - 1 and transparent[idx + w])
+                ):
+                    peel.append(idx)
+        if not peel:
+            break
+        for idx in peel:
+            transparent[idx] = 1
+
     alpha = Image.new("L", (w, h), 255)
     alpha_pixels = alpha.load()
     for y in range(h):
         row = y * w
         for x in range(w):
-            if visited[row + x] and _is_background(pixels[x, y]):
+            if transparent[row + x]:
                 alpha_pixels[x, y] = 0
-    # 腐蚀一圈去白边，再羽化。
-    alpha = alpha.filter(ImageFilter.MinFilter(3))
-    alpha = alpha.filter(ImageFilter.GaussianBlur(1.2))
+    # 只轻羽化，不腐蚀：腐蚀会吃掉白盖等浅色薄边，看起来发糊。
+    alpha = alpha.filter(ImageFilter.GaussianBlur(0.8))
     if scale < 1:
         alpha = alpha.resize((width, height), Image.LANCZOS)
     result = img.convert("RGBA")

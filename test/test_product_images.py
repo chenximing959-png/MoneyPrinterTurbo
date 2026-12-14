@@ -45,6 +45,22 @@ class CutoutTest(unittest.TestCase):
         # 产品内部黑色区域保持不透明。
         self.assertEqual(alpha.getextrema()[1], 255)
 
+    def test_white_cap_on_white_background_survives(self):
+        """回归：白底上的白色瓶盖（浅灰 225）不能被当背景抠掉。"""
+        img = _synthetic_product()
+        draw = ImageDraw.Draw(img)
+        # 瓶身 + 白色瓶盖，瓶盖与白背景直接相邻、带深色描边。
+        draw.rectangle([600, 180, 660, 350], fill=(160, 100, 40))
+        draw.rectangle([612, 120, 648, 180], fill=(225, 225, 225), outline=(90, 90, 90))
+        # 底部灰色投影应被清掉。
+        draw.ellipse([80, 515, 720, 560], fill=(215, 215, 215))
+        cutout, ok = product_images.cutout_product(img)
+        self.assertTrue(ok)
+        # cutout 已按 bbox 裁剪，瓶盖中心换算到裁剪坐标后应不透明。
+        alpha = cutout.getchannel("A")
+        # bbox 左上角约 (100,110)，瓶盖中心 (630,150) -> (530,40)
+        self.assertGreater(alpha.getpixel((530, 40)), 200)
+
     def test_dark_background_falls_back_to_card_mode(self):
         img = Image.new("RGB", (400, 300), (40, 35, 30))
         ImageDraw.Draw(img).rectangle([100, 80, 300, 220], fill=(200, 160, 80))
