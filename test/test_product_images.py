@@ -61,6 +61,21 @@ class CutoutTest(unittest.TestCase):
         # bbox 左上角约 (100,110)，瓶盖中心 (630,150) -> (530,40)
         self.assertGreater(alpha.getpixel((530, 40)), 200)
 
+    def test_edge_decontamination_no_white_halo(self):
+        """回归：黑色产品边缘不能残留白色光晕像素。"""
+        img = Image.new("RGB", (800, 600), (255, 255, 255))
+        ImageDraw.Draw(img).rectangle([100, 150, 700, 520], fill=(15, 15, 15))
+        cutout, ok = product_images.cutout_product(img)
+        self.assertTrue(ok)
+        px = cutout.load()
+        halo = 0
+        for y in range(cutout.height):
+            for x in range(cutout.width):
+                r, g, b, a = px[x, y]
+                if a > 30 and min(r, g, b) > 200:
+                    halo += 1
+        self.assertEqual(halo, 0)
+
     def test_dark_background_falls_back_to_card_mode(self):
         img = Image.new("RGB", (400, 300), (40, 35, 30))
         ImageDraw.Draw(img).rectangle([100, 80, 300, 220], fill=(200, 160, 80))

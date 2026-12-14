@@ -389,16 +389,67 @@ def cutout_product(image: Image.Image) -> tuple[Image.Image, bool]:
         for x in range(w):
             if transparent[row + x]:
                 alpha_pixels[x, y] = 0
-    # 只轻羽化，不腐蚀：腐蚀会吃掉白盖等浅色薄边，看起来发糊。
-    alpha = alpha.filter(ImageFilter.GaussianBlur(0.8))
     if scale < 1:
         alpha = alpha.resize((width, height), Image.LANCZOS)
-    result = img.convert("RGBA")
-    result.putalpha(alpha)
+    result = _erode_and_decontaminate(img, alpha)
     bbox = result.getbbox()
     if bbox:
         result = result.crop(bbox)
     return result, True
+
+
+def _erode_and_decontaminate(img: Image.Image, alpha: Image.Image) -> Image.Image:
+    """alpha 腐蚀 2px + 边缘颜色去污染，消除白边光晕。
+
+    白底照片边缘 1-3px 是产品色与白背景的抗锯齿混合色，直接合成
+    到深色/场景背景上会显一圈白线。处理：先把 alpha 腐蚀 2px
+    （MinFilter 5）切掉最外层混合像素，再轻羽化；然后把半透明
+    边缘带以及紧邻透明区的像素 RGB 替换为最近的内部不透明像素
+    颜色（多源 BFS 逐层向外扩散），这样边缘残留颜色是产品本色，
+    不是白色。白瓶盖主体有厚度，腐蚀 2px 只损失最外圈，不消失。
+    """
+    alpha = alpha.filter(ImageFilter.MinFilter(5))
+    alpha = alpha.filter(ImageFilter.GaussianBlur(0.7))
+    width, height = img.size
+    rgb = img.convert("RGB")
+    src = rgb.load()
+    a = alpha.load()
+    # 内部种子：完全不透明且四邻也不透明的像素，颜色可信。
+    # 待修复：alpha>0 但不满足种子条件的边缘带像素。
+    known = bytearray(width * height)
+    queue = deque()
+    for y in range(height):
+        row = y * width
+        for x in range(width):
+            if a[x, y] < 250:
+                continue
+            if (
+                (x == 0 or a[x - 1, y] >= 250)
+                and (x == width - 1 or a[x + 1, y] >= 250)
+                and (y == 0 or a[x, y - 1] >= 250)
+                and (y == height - 1 or a[x, y + 1] >= 250)
+            ):
+                known[row + x] = 1
+                queue.append((x, y))
+    out = rgb.copy()
+    out_px = out.load()
+    # BFS 从内部向边缘扩散：每个待修复像素取第一个到达它的种子色，
+    # 等价于最近内部像素颜色；扩散只进入 alpha>0 的边缘带。
+    while queue:
+        x, y = queue.popleft()
+        color = out_px[x, y]
+        for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+            if not (0 <= nx < width and 0 <= ny < height):
+                continue
+            idx = ny * width + nx
+            if known[idx] or a[nx, ny] == 0:
+                continue
+            known[idx] = 1
+            out_px[nx, ny] = color
+            queue.append((nx, ny))
+    result = out.convert("RGBA")
+    result.putalpha(alpha)
+    return result
 
 
 # ---------------------------------------------------------------- 合成工具
